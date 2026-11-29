@@ -8,10 +8,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opf-potpourri"
-version = "0.10.0"
+version = "0.10.1"
 description = "Multi-period Optimal Power Flow for distribution grids with storage — Pyomo models over pandapower networks"
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.10,<3.14"
 license = "MIT"
 # LICENSE is the canonical text; LICENSES/MIT.txt is the byte-identical
 # copy the REUSE specification expects, and a test keeps the two in step.
@@ -30,6 +30,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Mathematics",

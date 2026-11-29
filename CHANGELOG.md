@@ -5,6 +5,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-11-29
+
+Python 3.13 is supported, and the PGLib loader builds transformers the way
+MATPOWER does.
+
+### Changed
+
+- **Python 3.13 is supported.** `requires-python` is `>=3.10,<3.14` (it was
+  `<3.13`; nothing in the dependency set excluded 3.13). The unit suite passes
+  on 3.13 with the pinned dependencies, and CI runs it there next to 3.12,
+  which stays the development interpreter (`environment.yaml`,
+  `.python-version`, `uv.lock`).
+
+### Fixed
+
+- `load_pglib_case` now builds the base power flow's branch table with the pi
+  transformer model, as MATPOWER does (new `TRAFO_MODEL_KEY` on the network;
+  absent keeps pandapower's T model). The T model gave transformers with a
+  magnetising branch a series impedance about 0.1 % off, which left a 0.12 MW
+  power-balance residual on PGLib case300_ieee. The solved objective was
+  already on the reference; the solution now also satisfies the case's own
+  equations.
+
 ## [0.10.0] — 2026-11-17
 
 Correct multi-period reference angles, thermal dynamics and dispatch handling,
