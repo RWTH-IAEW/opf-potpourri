@@ -14,7 +14,10 @@ MATPOWER case written to ``tmp_path`` (no submodule needed):
 * those sgens were marked controllable although they are fixed injections;
 * every transformer tap was encoded on the high-voltage side although
   MATPOWER's ``TAP`` acts on the from bus (case162_ieee_dtc, case300_ieee:
-  AC-OPF infeasible within the voltage band).
+  AC-OPF infeasible within the voltage band);
+* a phase shift kept its sign when the from bus is the low-voltage side
+  (case10480_goc: parallel +/-5 degree shifters left 700 MW of power-balance
+  residual).
 """
 
 import numpy as np
@@ -260,3 +263,48 @@ def test_slack_bus_without_generator_gets_a_zero_capacity_ext_grid(tmp_path):
     model.add_OPF(angle_limits=True)
     assert 0 in model.model.b0
     assert (net.poly_cost.et == "ext_grid").sum() == 0
+
+
+def _shifter_case(tmp_path):
+    """TINY_CASE with the transformer a 5 degree phase shifter at nominal ratio."""
+    row = "\t4\t2\t0.002\t0.04\t0\t100\t100\t100\t1.05\t0\t1\t-30\t30;"
+    assert row in TINY_CASE
+    path = tmp_path / "pglib_opf_shifter.m"
+    path.write_text(
+        TINY_CASE.replace(
+            row, "\t4\t2\t0.002\t0.04\t0\t100\t100\t100\t1\t5\t1\t-30\t30;"
+        )
+    )
+    return path
+
+
+def test_phase_shift_changes_sign_when_the_from_bus_is_the_lv_bus(tmp_path):
+    path = _shifter_case(tmp_path)
+    net = load_pglib_case(path)
+    trafo = net.trafo.iloc[0]
+    assert trafo.lv_bus == 3  # MATPOWER from bus 4 is the 20 kV side
+    # MATPOWER: +5 degrees from bus 4 to bus 2; pandapower measures hv -> lv
+    assert trafo.shift_degree == pytest.approx(-5.0)
+    # opting out keeps what the converter wrote
+    raw = load_pglib_case(path, align_tap_sides=False)
+    assert raw.trafo.iloc[0].shift_degree == pytest.approx(5.0)
+
+
+def test_phase_shifter_admittance_matches_matpower(tmp_path):
+    """Ybus off-diagonals of a phase shifter follow MATPOWER's makeYbus.
+
+    MATPOWER, from bus f to bus t with ratio tau and shift theta:
+    Y[f, t] = -ys / (tau * exp(-j theta)), Y[t, f] = -ys / (tau * exp(j theta)).
+    """
+    from pandapower.pypower.makeYbus import makeYbus
+
+    net = load_pglib_case(_shifter_case(tmp_path))
+    pp.rundcpp(net)
+    ppc = net._ppc
+    Y = makeYbus(ppc["baseMVA"], ppc["bus"], ppc["branch"])[0].toarray()
+    lk = net._pd2ppc_lookups["bus"]
+    ys = 1 / complex(0.002, 0.04)
+    theta = np.deg2rad(5.0)
+    f, t = lk[3], lk[1]  # MATPOWER buses 4 and 2
+    assert Y[f, t] == pytest.approx(-ys / np.exp(-1j * theta), rel=2e-3)
+    assert Y[t, f] == pytest.approx(-ys / np.exp(1j * theta), rel=2e-3)
