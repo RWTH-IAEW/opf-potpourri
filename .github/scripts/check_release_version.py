@@ -28,9 +28,13 @@ import os
 import pathlib
 import re
 import sys
-import tomllib
 
 import yaml
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10: the same parser, under its PyPI name
+    import tomli as tomllib
 
 # --- configuration -------------------------------------------------------
 PYPROJECT = pathlib.Path("pyproject.toml")
