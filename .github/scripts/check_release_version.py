@@ -33,7 +33,7 @@ import yaml
 
 try:
     import tomllib
-except ModuleNotFoundError:  # Python 3.10: the same parser, under its PyPI name
+except ModuleNotFoundError:  # Python 3.10: same parser, PyPI name
     import tomli as tomllib
 
 # --- configuration -------------------------------------------------------
