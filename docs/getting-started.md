@@ -118,6 +118,10 @@ uv run pytest -m "not integration"
 pandapower release requires pandas 2.3 and NumPy below 2.5, so those bounds
 also apply when updating with `uv lock --upgrade`.
 
+CI runs the unit tests on Python 3.10 to 3.13 with an unpinned `pip install`,
+which is what a user gets from PyPI. The conda environment pins Python 3.12 and
+every package and is tested separately.
+
 #### AC power-flow backend
 
 `lightsim2grid` is installed by default. Initial power flows, multi-period
