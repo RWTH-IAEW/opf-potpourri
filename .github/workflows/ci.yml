@@ -98,6 +98,32 @@ jobs:
         shell: bash -el {0}
         run: pytest tests/unit_tests/ -m "not integration" -v
 
+  # The matrix above does not select an interpreter (the conda environment
+  # fixes it at 3.12), so Python 3.13 gets a job of its own: the same steps
+  # with the interpreter pin in environment.yaml swapped.
+  unit-tests-py313:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Python 3.13 in the environment file
+        run: |
+          sed -i 's/^  - python=3.12.16$/  - python=3.13/' environment.yaml
+          grep -q '^  - python=3.13$' environment.yaml
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          environment-file: environment.yaml
+          activate-environment: potpourri_env
+          auto-activate-base: false
+      - name: Install package
+        shell: bash -el {0}
+        run: pip install -e ".[dev]"
+      - name: Show the interpreter
+        shell: bash -el {0}
+        run: python --version
+      - name: Run unit tests (no solver required)
+        shell: bash -el {0}
+        run: pytest tests/unit_tests/ -m "not integration" -v
+
   install-test:
     runs-on: ubuntu-latest
     steps:

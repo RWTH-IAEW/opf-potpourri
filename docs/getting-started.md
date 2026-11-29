@@ -10,7 +10,7 @@ If you want to use `potpourri` in your own scripts or notebooks without
 modifying the source code, install the released package directly from PyPI.
 This is the recommended path for most users.
 
-**Requirements:** Python 3.10–3.12.
+**Requirements:** Python 3.10–3.13.
 
 ```bash
 pip install opf-potpourri
@@ -42,7 +42,7 @@ python -c "import potpourri; print(potpourri.__version__)"
 Clone the repository and install in editable mode if you plan to modify the
 source code, run the full test suite, or build the documentation locally.
 
-**Requirements:** Python 3.10–3.12 and Conda (or Mamba).
+**Requirements:** Python 3.10–3.13 and Conda (or Mamba).
 
 #### Option A — Conda / Mamba (recommended)
 
@@ -113,7 +113,7 @@ uv sync --all-extras --locked
 uv run pytest -m "not integration"
 ```
 
-`uv.lock` resolves the latest compatible releases for Python 3.10–3.12;
+`uv.lock` resolves the latest compatible releases for Python 3.10–3.13;
 `.python-version` selects Python 3.12.16 for development. The current
 pandapower release requires pandas 2.3 and NumPy below 2.5, so those bounds
 also apply when updating with `uv lock --upgrade`.
