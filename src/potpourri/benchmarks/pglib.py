@@ -103,7 +103,9 @@ def load_pglib_case(
             ``matpowercaseframes``.
 
     Returns:
-        A pandapower network with ``net.poly_cost`` populated (one row per
+        A pandapower network with ``net[TRAFO_MODEL_KEY] = "pi"`` set (the
+        key is `potpourri.models.basemodel.TRAFO_MODEL_KEY`) and
+        ``net.poly_cost`` populated (one row per
         generation element, polynomial coefficients in ``cp{0,1,2}_eur``).
     """
     path = _resolve_case_path(case)
@@ -162,6 +164,13 @@ def load_pglib_case(
 
     if rebalance_initial_dispatch:
         _rebalance_initial_dispatch(net)
+
+    # MATPOWER's branch is the pi-equivalent; pandapower's default T model
+    # gives transformers with a magnetising branch a slightly different
+    # series impedance (0.1 % on case300_ieee, a 0.12 MW balance residual).
+    from potpourri.models.basemodel import TRAFO_MODEL_KEY
+
+    net[TRAFO_MODEL_KEY] = "pi"
 
     return net
 

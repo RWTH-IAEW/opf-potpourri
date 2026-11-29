@@ -79,6 +79,15 @@ from potpourri.models.solver_guard import check_integrality_support
 #: no preprocessing at all.
 BUS_ORIGIN_KEY = "_potpourri_bus_origin"
 
+#: Key under which a caller can store the transformer model (`"t"` or `"pi"`)
+#: that the base power flow builds the `ppc` branch table with. Absent means
+#: pandapower's default (`"t"`). Set to `"pi"` for networks that come from
+#: MATPOWER data, whose branch model is the pi-equivalent: the T model turns
+#: a transformer's magnetising branch into a slightly different series
+#: impedance (about $b x / 4$ relative, 0.1 % on PGLib case300_ieee), which
+#: shows up as a power-balance residual of the order of 0.1 MW.
+TRAFO_MODEL_KEY = "_potpourri_trafo_model"
+
 
 class Basemodel:
     """Pyomo-based optimization model for single-period power system analysis.
@@ -321,7 +330,10 @@ class Basemodel:
         """
         try:
             pp.runpp(
-                self.net, voltage_depend_loads=False, lightsim2grid="auto"
+                self.net,
+                voltage_depend_loads=False,
+                lightsim2grid="auto",
+                trafo_model=self.net.get(TRAFO_MODEL_KEY, "t"),
             )
             return
         except pp.LoadflowNotConverged:
@@ -331,7 +343,9 @@ class Basemodel:
                 "starting point instead."
             )
             try:
-                pp.rundcpp(self.net)
+                pp.rundcpp(
+                    self.net, trafo_model=self.net.get(TRAFO_MODEL_KEY, "t")
+                )
             except FloatingPointError:
                 self._tables_without_power_flow()
                 return
@@ -361,6 +375,9 @@ class Basemodel:
             "has zero reactance); using pandapower's network tables with a "
             "flat start instead."
         )
+        # `_pd2ppc` reads `net._options`, which the failed `runpp` /
+        # `rundcpp` call in `_run_base_power_flow` set (including
+        # `trafo_model` from `TRAFO_MODEL_KEY`) before it raised.
         ppc, _ = _pd2ppc(self.net)
         first, last = self.net._gen_order["ext_grid"]
         ppc["internal"]["ref_gens"] = np.arange(int(first), int(last))
