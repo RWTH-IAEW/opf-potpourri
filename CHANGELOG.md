@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.2] — 2026-11-29
+
+Correct the phase shift of transformers in the PGLib loader.
+
+### Fixed
+
+- `load_pglib_case` now negates a transformer's `shift_degree` when
+  MATPOWER's from bus is the pandapower `lv_bus`. MATPOWER's `SHIFT` runs from
+  the from bus to the to bus, pandapower's from `hv_bus` to `lv_bus`, and the
+  converter copied the value unchanged, so a phase shifter whose from bus is
+  on the low-voltage side pushed power the wrong way. On PGLib
+  case10480_goc, three pairs of parallel 5 degree shifters left up to 730 MW
+  of power-balance residual at six buses; the solution now satisfies the
+  case's equations and an independent oracle accepts it (gap 2e-5). Of the ten
+  PGLib files with active phase shifters, only case10480_goc and
+  case24464_goc have shifters with the from bus on the lower-voltage side (six
+  each); case300_ieee with its api and sad variants, case1354, case2869,
+  case9241 and case19402_goc solve as before. The 0.10.1 release contains the
+  old behaviour.
+
 ## [0.10.1] — 2026-11-29
 
 Python 3.13 is supported, and the PGLib loader builds transformers the way

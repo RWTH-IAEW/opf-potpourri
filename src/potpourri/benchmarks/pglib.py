@@ -364,10 +364,11 @@ def _attach_branch_angle_limits(net: pp.pandapowerNet, mpc_path: Path) -> None:
 
 
 def _align_transformer_tap_sides(net: pp.pandapowerNet, mpc_path: Path) -> int:
-    """Put each transformer's tap on the side MATPOWER assumes.
+    """Put each transformer's tap and phase shift on the side MATPOWER assumes.
 
     Move the tap of every transformer whose MATPOWER from bus is the
-    pandapower ``lv_bus`` to ``tap_side="lv"``.
+    pandapower ``lv_bus`` to ``tap_side="lv"``, and negate its
+    ``shift_degree``.
 
     MATPOWER models an off-nominal ratio ``TAP`` as an ideal transformer at
     the from bus (``Yff = ys / TAP²``, ``Ytt = ys``). pandapower's converter
@@ -377,6 +378,15 @@ def _align_transformer_tap_sides(net: pp.pandapowerNet, mpc_path: Path) -> int:
     matrix built from the pandapower network matches MATPOWER's to the
     rounding of the transformer parameters (1e-2 p.u. on case162/case300
     instead of 5–12 p.u.).
+
+    The phase shift needs the same care. MATPOWER's ``SHIFT`` is the angle
+    from the from bus to the to bus; pandapower's ``shift_degree`` is
+    measured from ``hv_bus`` to ``lv_bus`` and the converter copies the
+    value unchanged. When the from bus is the low-voltage side the two
+    directions are opposite, so the sign flips. Without that a phase shifter
+    pushes power the wrong way (a pair of parallel +/-5 degree shifters on
+    case10480_goc left 700 MW of power-balance residual at six buses). This
+    applies at nominal ratio too, which the tap logic skips.
 
     Returns the number of transformers re-encoded. Transformers are matched
     to MATPOWER branches by their bus pair, like the angle limits.
@@ -395,6 +405,11 @@ def _align_transformer_tap_sides(net: pp.pandapowerNet, mpc_path: Path) -> int:
     fr = branch["F_BUS"].astype(int).values - 1
     to = branch["T_BUS"].astype(int).values - 1
     tap = branch["TAP"].astype(float).fillna(0.0).values
+    shift = (
+        branch["SHIFT"].astype(float).fillna(0.0).values
+        if "SHIFT" in branch.columns
+        else np.zeros(len(branch))
+    )
 
     hv = net.trafo["hv_bus"].astype(int).values
     lv = net.trafo["lv_bus"].astype(int).values
@@ -412,10 +427,17 @@ def _align_transformer_tap_sides(net: pp.pandapowerNet, mpc_path: Path) -> int:
             continue
         k = hit[0]
         used[k] = True
-        if tap[i] in (0.0, 1.0) or hv[k] == fr[i]:
-            continue  # nominal ratio, or the tap already sits on the from bus
+        if hv[k] == fr[i]:
+            continue  # the from bus is the hv bus: tap and shift already fit
+        if shift[i] != 0.0:
+            col = net.trafo.columns.get_loc("shift_degree")
+            net.trafo.iat[k, col] = -float(net.trafo.iat[k, col])
+            moved += 1
+        if tap[i] in (0.0, 1.0):
+            continue  # nominal ratio: no tap to move
         net.trafo.iat[k, net.trafo.columns.get_loc("tap_side")] = "lv"
-        moved += 1
+        if shift[i] == 0.0:
+            moved += 1
     return moved
 
 
