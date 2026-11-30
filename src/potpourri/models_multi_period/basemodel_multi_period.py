@@ -9,6 +9,7 @@ Extends Basemodel with a time dimension and simbench profile integration.
 
 import pandas as pd
 import pyomo.environ as pyo
+from contextlib import nullcontext
 from math import pi
 import copy
 import numpy as np
@@ -16,6 +17,7 @@ import pandapower as pp
 import simbench as sb
 import time as ctime
 from loguru import logger
+from potpourri.models.bound_presolve import limits_as_bounds_for_solve
 from potpourri.models.incidence import incidence_scope
 from potpourri.models.solver_guard import check_integrality_support
 from potpourri.models_multi_period.init_pyo_from_pp_res_multi_period import (
@@ -448,10 +450,18 @@ class Basemodel_multi_period:
         neos_opt="bonmin",
         warm_start=True,
         relax_integrality: bool = False,
+        limits_as_bounds: bool = True,
     ):
         """Solve the multi-period OPF model with the specified solver.
 
         Args:
+            limits_as_bounds: For IPOPT, hand every active constraint of the
+                form `lo <= x <= hi` to the solver as bounds of `x` for the
+                duration of the solve and restore the constraints afterwards
+                (module `potpourri.models.bound_presolve`). The solution is the
+                same and IPOPT does less work per step.
+                Constraints keep their names and `active` flags. Ignored for
+                other solvers.
             relax_integrality: A model with free integer variables (discrete
                 tap positions, shunt steps, hosting-capacity binaries) handed
                 to a continuous-only solver such as IPOPT raises
@@ -549,11 +559,16 @@ class Basemodel_multi_period:
                 optimizer.options["max_iter"] = max_iter
                 logger.debug("Solver max_iter set to {}", max_iter)
 
-            self.results = optimizer.solve(
-                self.model,
-                load_solutions=load_solutions,
-                tee=print_solver_output,
-            )
+            with (
+                limits_as_bounds_for_solve(self.model)
+                if limits_as_bounds and solver.startswith("ipopt")
+                else nullcontext()
+            ):
+                self.results = optimizer.solve(
+                    self.model,
+                    load_solutions=load_solutions,
+                    tee=print_solver_output,
+                )
 
         # Only the termination check is guarded: a result object without a
         # solver status is a solver-interface problem, not a modelling one.

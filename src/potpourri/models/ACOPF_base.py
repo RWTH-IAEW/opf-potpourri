@@ -330,12 +330,13 @@ class ACOPF(AC, OPF):
 
             self.static_generation_data["p_inst"] = p_inst
 
-            self.static_generation_data["max_q"][sgens_var_q] = [
+            # `.loc[rows, column]`, see the note on max_p / min_p below.
+            self.static_generation_data.loc[sgens_var_q, "max_q"] = [
                 q_max_table[0, int(self.static_generation_data.var_q[g])]
                 * self.static_generation_data["p_inst"][g]
                 for g in sgens_var_q
             ]
-            self.static_generation_data["min_q"][sgens_var_q] = [
+            self.static_generation_data.loc[sgens_var_q, "min_q"] = [
                 q_max_table[1, int(self.static_generation_data.var_q[g])]
                 * self.static_generation_data["p_inst"][g]
                 for g in sgens_var_q

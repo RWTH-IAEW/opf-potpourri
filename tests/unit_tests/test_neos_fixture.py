@@ -13,8 +13,13 @@ module checks that behaviour without needing the outage: a stand-in model
 raises the error the kestrel plugin raises, and the fixture must skip.
 """
 
+import signal
+import time
+
 import pytest
 from pyomo.opt.parallel.manager import ActionManagerError
+
+from tests.conftest import NeosTimeout, call_with_timeout
 
 
 class _FailingSubmission:
@@ -43,3 +48,22 @@ def test_neos_fixture_skips_when_the_server_returns_no_solution(neos):
 def test_neos_fixture_passes_results_through(neos):
     results = neos(_Solved(), neos_opt="cbc")
     assert results == {"solver": "neos", "opt": "cbc"}
+
+
+needs_sigalrm = pytest.mark.skipif(
+    not hasattr(signal, "SIGALRM"), reason="the time limit needs SIGALRM"
+)
+
+
+@needs_sigalrm
+def test_a_call_that_takes_too_long_is_stopped():
+    started = time.perf_counter()
+    with pytest.raises(NeosTimeout):
+        call_with_timeout(lambda: time.sleep(10), 0.2)
+    assert time.perf_counter() - started < 5
+
+
+@needs_sigalrm
+def test_a_call_in_time_returns_its_result_and_leaves_no_timer():
+    assert call_with_timeout(lambda: 42, 5) == 42
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)

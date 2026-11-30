@@ -12,10 +12,9 @@ Two things this example shows:
   snapshot under every registered code and reports the resulting Q(P)
   envelope and dispatch.
 
-  VDE-AR-N 4110 is registered but **provisional**: it currently reuses the
-  VDE-AR-N 4105 values as a placeholder, so selecting it emits a
-  ``ProvisionalGridCodeWarning`` and its results are *not* 4110-compliant.
-  This example surfaces that warning rather than silencing it.
+  A code whose values are only placeholders would emit a
+  ``ProvisionalGridCodeWarning``.  None of the registered codes is
+  provisional, and this example would show the warning if one were.
 
 * **Assigning a different strategy per sgen.**  Section 2 gives each PV unit
   its own controller: Q(P)/Q(U), fixed cos(phi), cos(phi)(P), and P(U)
