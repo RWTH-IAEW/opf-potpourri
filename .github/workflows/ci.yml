@@ -79,36 +79,48 @@ jobs:
       # references, invalid config) to build failures.
       - run: mkdocs build --strict
 
+  # Packages unpinned, as a user gets them from pip: this is what
+  # `requires-python` promises. Python and the solvers (IPOPT, GLPK) come from
+  # conda-forge, because several unit tests solve with them. The check below
+  # fails if the interpreter that ran is not the one in the job name (the conda
+  # environment used to fix Python at 3.12 whatever the matrix said).
   unit-tests:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: conda-incubator/setup-miniconda@v3
         with:
-          environment-file: environment.yaml
-          activate-environment: potpourri_env
+          python-version: ${{ matrix.python-version }}
+          channels: conda-forge
+          conda-remove-defaults: "true"
+          activate-environment: test
           auto-activate-base: false
+      - name: Install the solvers
+        shell: bash -el {0}
+        run: conda install -y -c conda-forge "ipopt=3.14.*" glpk
+      - name: Check the interpreter
+        shell: bash -el {0}
+        run: |
+          python --version
+          python -c "import sys; assert '.'.join(map(str, sys.version_info[:2])) == '${{ matrix.python-version }}', sys.version"
+      # pyyaml and shapely are optional: without them some tests skip.
       - name: Install package
         shell: bash -el {0}
-        run: pip install -e ".[dev]"
-      - name: Run unit tests (no solver required)
+        run: pip install -e ".[dev]" pyyaml shapely
+      - name: Run unit tests
         shell: bash -el {0}
         run: pytest tests/unit_tests/ -m "not integration" -v
 
-  # The matrix above does not select an interpreter (the conda environment
-  # fixes it at 3.12), so Python 3.13 gets a job of its own: the same steps
-  # with the interpreter pin in environment.yaml swapped.
-  unit-tests-py313:
+  # The reproducible environment: Python and every package pinned by
+  # environment.yaml, with the conda-forge IPOPT and GLPK.
+  unit-tests-pinned:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Use Python 3.13 in the environment file
-        run: |
-          sed -i 's/^  - python=3.12.16$/  - python=3.13/' environment.yaml
-          grep -q '^  - python=3.13$' environment.yaml
       - uses: conda-incubator/setup-miniconda@v3
         with:
           environment-file: environment.yaml
