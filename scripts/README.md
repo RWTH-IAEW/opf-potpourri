@@ -44,9 +44,9 @@ python scripts/minimal_ac_power_flow.py
 |--------|---------------------|
 | `multi_period_acopf.py` | 24-hour AC OPF (96 × 15 min) without storage; all time steps solved jointly as one NLP |
 | `battery_multi_period_opf.py` | Multi-period AC OPF with battery storage; compares voltage deviation with and without batteries; shows SOC trajectories |
-| `hosting_capacity_opf.py` | Hosting capacity analysis with binary wind placement, VDE-AR-N 4105 grid-code Q constraints, and eps/SWmin parameter sweeps |
+| `hosting_capacity_opf.py` | Hosting capacity analysis with binary wind placement, VDE-AR-N 4105 grid-code Q constraints, and eps/SWmin parameter sweeps; the sweeps take about 20 minutes with Gurobi on a shared 64-core machine |
 | `q_control_opf.py` | **VDE-AR-N 4105 Q-control**: annotate PV/wind sgens with `var_q` and solve (1) a single-period AC OPF comparing the Q(P)/Q(U) modes, (2) the PV inverter controller modes (P(U) curtailment, fixed cos(φ), cos(φ)(P)), and (3) a 24-step multi-period AC OPF with automatic Q-control detection |
-| `grid_code_q_strategies.py` | **Grid-code selection and per-sgen strategies**: solves one snapshot under each registered grid code (`add_OPF(grid_code=…)`), surfacing the provisional-values warning for VDE-AR-N 4110; then assigns Q(P)/Q(U), fixed cos(φ), cos(φ)(P) and P(U) curtailment to different PV units in one multi-period model and reports which constraint blocks were built |
+| `grid_code_q_strategies.py` | **Grid-code selection and per-sgen strategies**: solves one snapshot under each registered grid code (`add_OPF(grid_code=…)`), and reports the capability envelope, objective and voltage band for each; then assigns Q(P)/Q(U), fixed cos(φ), cos(φ)(P) and P(U) curtailment to different PV units in one multi-period model and reports which constraint blocks were built |
 | `oltc_voltage_control_demo.py` | **On-load tap changer as an OPF decision**: a sunny-day window on the SimBench LV rural1 network with its regulated 20/0.4 kV distribution transformer (±2 × 2.5 %) under `enable_oltc` — fixed tap vs. continuous relaxation vs. discrete schedule (rounded, optionally Gurobi MINLP), plus pandapower's local `DiscreteTapControl` for comparison; plots min/max voltage, tap position, transformer loading and PV curtailment over time |
 
 ### Documentation
@@ -83,7 +83,7 @@ python scripts/minimal_ac_power_flow.py
 | `compute_feasible_operation_region.py` | IPOPT |
 | `multi_period_acopf.py` | IPOPT |
 | `battery_multi_period_opf.py` | IPOPT |
-| `hosting_capacity_opf.py` | GLPK (MindtPy); Gurobi recommended for larger runs |
+| `hosting_capacity_opf.py` | **Gurobi 12+** (`gurobi_direct_minlp`, global MINLP); `mindtpy` with IPOPT and GLPK is the alternative, set by `SOLVER` in the script |
 | `q_control_opf.py` | IPOPT |
 | `grid_code_q_strategies.py` | IPOPT |
 | `ehv_grid_opf.py` | GLPK (DC-OPF) + IPOPT (AC-OPF) |

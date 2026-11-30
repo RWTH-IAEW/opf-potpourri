@@ -5,6 +5,47 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.3] — 2026-11-29
+
+Faster IPOPT solves, a transformer results fix, and re-measured numbers in the
+example scripts and the solver comparison.
+
+### Added
+
+- **`solve(limits_as_bounds=True)` hands single-variable limits to IPOPT as
+  variable bounds.** Voltage and generator limits are constraints of the form
+  `lo <= x <= hi` (`v_pyo`, `PG_Constraint`, `QG_pyo`); in the NL file they
+  are general inequalities with a slack variable and a KKT row each. For the
+  duration of an IPOPT solve every active constraint of that form becomes a
+  bound of `x` (new module `potpourri.models.bound_presolve`), and the model
+  is restored afterwards: constraints, names and `active` flags are unchanged,
+  `model.v_pyo.deactivate()` still switches the voltage limits off, and
+  deactivated constraints are left alone. The optimum is the same; on PGLib
+  case9241_pegase the solve takes about 20 % less time and on case2869_pegase
+  about 12 % (IPOPT 3.14.20, MUMPS, flat start, repeated runs). On by default
+  for `Basemodel.solve` and the multi-period `solve`; pass
+  `limits_as_bounds=False` to get the previous behaviour. Other solvers are
+  not affected.
+
+### Fixed
+
+- **Transformer results are written for every transformer, also when the
+  model has no base power flow.** `_trafo_results_to_net` reindexes
+  `net.res_trafo` to `net.trafo.index` first, so the writer no longer raises
+  on a network whose result tables are empty (the four Polish PGLib cases hit
+  this; they now solve, AC gaps at most 0.01 %). Out-of-service transformers
+  get 0.0.
+- `ACOPF` sets the wind `max_q_mvar`/`min_q_mvar` with `.loc` instead of
+  chained assignment, which warns under pandas 2.x and stops working under
+  copy-on-write.
+
+### Changed
+
+- The example scripts and `docs/user-guide/solvers.md` carry re-measured
+  numbers (LPAC speed-up 13-18x, multi-period LPAC timings, the solver
+  comparison table, hosting capacity needs Gurobi 12+ and about 20 min). The
+  `grid_code_q_strategies` docstring no longer calls the result provisional.
+
 ## [0.10.2] — 2026-11-29
 
 Correct the phase shift of transformers in the PGLib loader.

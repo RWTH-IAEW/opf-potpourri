@@ -154,15 +154,15 @@ Outer approximation is only globally valid for *convex* MINLP. The AC OPF is non
 
 ### Choosing between them
 
-Measured on SimBench `1-LV-rural1--0-sw` (15 buses), 120 s limit:
+Measured on SimBench `1-LV-rural1--0-sw` (15 buses) with a 120 s limit, Gurobi 14 and IPOPT 3.14, on a shared 64-core machine. The first two rows are one snapshot (`scripts/hosting_capacity_opf.py`), the last is the 24-step sunny window of `scripts/oltc_voltage_control_demo.py`:
 
-| Model | `gurobi_direct_minlp` | `mindtpy` |
-|-------|----------------------|-----------|
-| ACOPF (continuous) | same optimum as IPOPT, but hits the time limit proving global optimality | — (use IPOPT: ~10 s) |
-| ACOPF + discrete tap | `maxTimeLimit`, obj `7.7e-5` | `feasible`, obj `8.2e-3` (~100× worse) |
-| HC_ACOPF (14 binaries) | `optimal` in ~8 s | fails on uninitialised `pLfrom` |
+| Model | `gurobi_direct_minlp` | `mindtpy` | IPOPT |
+|-------|----------------------|-----------|-------|
+| ACOPF (continuous) | same optimum as IPOPT, but runs into the time limit proving global optimality | — | optimal in 0.1 s |
+| HC_ACOPF (14 binaries) | `optimal` in 1.6 s | `optimal` in 0.9 s, same objective | — (integer variables) |
+| ACOPF_multi_period, discrete tap (24 steps) | `maxTimeLimit` after 122 s, objective `0.283`, no better than the fixed tap | — | `solve_oltc_round_and_fix`: optimal in 2.4 s, objective `0.00242` (relaxation `0.00237`) |
 
-Rules of thumb: use **IPOPT** for continuous AC OPF — Gurobi finds the same optimum but burns the rest of the budget closing the global gap. Use **`gurobi_direct_minlp`** once integer variables are present. Always pass `time_limit`, and check `termination_condition`: `maxTimeLimit` means the incumbent is feasible but not proven globally optimal.
+Rules of thumb: use **IPOPT** for continuous AC OPF — Gurobi finds the same optimum but burns the rest of the budget closing the global gap. Use **`gurobi_direct_minlp`** once integer variables are present; `mindtpy` solved the hosting-capacity instance as well, but outer approximation is only a local method here. For discrete taps over a horizon, `solve_oltc_round_and_fix` was faster and far better than the global solver's incumbent within the budget. Always pass `time_limit`, and check `termination_condition`: `maxTimeLimit` means the incumbent is feasible but not proven globally optimal.
 
 ### Integer variables and continuous solvers
 
@@ -178,11 +178,12 @@ For the discrete tap positions and shunt steps of
 route that needs IPOPT only: `solve_oltc_round_and_fix()` /
 `solve_shunt_round_and_fix()` solve the relaxation, round the controls (in
 time order and within their change limits), fix them and re-solve. It is a
-heuristic; the relaxed objective it reports is a bound. On SimBench-sized
-multi-period models the global MINLP finds incumbents quickly but needs many
-minutes to prove optimality even for a single step of a 15-bus feeder, so
-the heuristic is the practical default for horizons and the global solver
-for single-period cases.
+heuristic; the relaxed objective it reports is a bound. On the 24-step window
+of `scripts/oltc_voltage_control_demo.py` the global MINLP had not improved on
+the fixed-tap solution after 122 s, while the heuristic ended 2 % above its
+own relaxation after 2.4 s. The heuristic is therefore the practical default
+for horizons, and the global solver is for single-period cases, where it
+solved the hosting-capacity instance in under two seconds.
 
 ## NEOS — remote solver
 

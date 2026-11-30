@@ -5,6 +5,7 @@
 """Shared pytest fixtures for the potpourri test suite."""
 
 import os
+import signal
 import socket
 import xmlrpc.client
 
@@ -16,6 +17,47 @@ from pyomo.opt.parallel.manager import ActionManagerError
 #: Seconds to wait for the NEOS server to answer a ping before the NEOS
 #: tests are skipped as unreachable.
 NEOS_PING_TIMEOUT_S = 15
+
+#: Seconds a NEOS solve may take before the test is skipped. The public queue
+#: can hold a job for far longer than any local solve (12 minutes per test
+#: were seen in CI), and a test that waits for it holds up the whole pipeline.
+NEOS_SOLVE_TIMEOUT_S = 300
+
+
+class NeosTimeout(Exception):
+    """A NEOS solve did not answer within the time allowed."""
+
+
+def call_with_timeout(call, timeout_s):
+    """Run ``call()`` and raise `NeosTimeout` if it takes longer than allowed.
+
+    Uses an interval timer and a signal handler, so it works on Unix and in the
+    main thread, which is where pytest runs tests. Without ``SIGALRM``
+    (Windows) the call runs without a limit.
+
+    Args:
+        call: A function without arguments.
+        timeout_s: Seconds to allow; fractions are fine.
+
+    Returns:
+        Whatever ``call()`` returns.
+
+    Raises:
+        NeosTimeout: If ``call()`` did not return in time.
+    """
+    if not hasattr(signal, "SIGALRM"):
+        return call()
+
+    def on_alarm(signum, frame):
+        raise NeosTimeout(f"no answer within {timeout_s} s")
+
+    previous = signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, timeout_s)
+    try:
+        return call()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _neos_reachable() -> bool:
@@ -50,7 +92,8 @@ def neos():
     an `ActionManagerError`), is a service problem, not a defect in this
     package, so the test is skipped with the reason instead of failing the
     suite. Seen on 2026-10-01, when NEOS's CPLEX queue rejected every
-    submission while its IPOPT and CBC queues kept working.
+    submission while its IPOPT and CBC queues kept working. A job that the
+    queue holds for longer than `NEOS_SOLVE_TIMEOUT_S` is skipped as well.
 
     Returns:
         A callable ``run(model_obj, **solve_kwargs)`` that calls
@@ -72,7 +115,12 @@ def neos():
             The solver results.
         """
         try:
-            return model_obj.solve(solver="neos", **solve_kwargs)
+            return call_with_timeout(
+                lambda: model_obj.solve(solver="neos", **solve_kwargs),
+                NEOS_SOLVE_TIMEOUT_S,
+            )
+        except NeosTimeout:
+            pytest.skip(f"NEOS did not answer within {NEOS_SOLVE_TIMEOUT_S} s")
         except (ActionManagerError, xmlrpc.client.Error, OSError) as err:
             pytest.skip(f"NEOS did not return a solution: {err}")
 

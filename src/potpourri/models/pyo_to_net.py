@@ -413,6 +413,12 @@ def _trafo_results_to_net(net, model):
     Returns:
         None. The result tables are filled in place.
     """
+    # One row per transformer, as pandapower fills the table. It is empty when
+    # no base power flow ran (a zero-reactance branch), and the assignments
+    # below would then create rows for the in-service transformers only and
+    # fail on the positional ones further down when some are out of service.
+    net.res_trafo = net.res_trafo.reindex(net.trafo.index)
+
     net.res_trafo.p_hv_mw = model.pThv.get_values()
     net.res_trafo.p_hv_mw *= model.baseMVA.value
     net.res_trafo.p_lv_mw = model.pTlv.get_values()

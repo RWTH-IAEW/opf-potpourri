@@ -88,7 +88,9 @@ and demonstrates explicit battery parameter sizing.
 ### `hosting_capacity_opf.py`
 Hosting capacity analysis with binary wind placement.  Sweeps the minimum
 turbine size (`SWmin`) and the wind-vs-loss trade-off parameter (`eps`).
-Enforces grid-code Q constraints from the selected VDE-AR-N rule.
+Enforces grid-code Q constraints from the selected VDE-AR-N rule.  Solved as
+a global MINLP with Gurobi 12 or newer (`gurobi_direct_minlp`); the sweeps take
+about 20 minutes.  `SOLVER = "mindtpy"` is the alternative and needs IPOPT and GLPK.
 
 ### `oltc_voltage_control_demo.py`
 The on-load tap changer as an OPF decision.  Takes a sunny-day window of the
