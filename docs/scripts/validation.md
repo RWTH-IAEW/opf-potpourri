@@ -81,6 +81,12 @@ export NEOS_EMAIL="your@email.address"
 
 ## Example output
 
+The numbers below are an illustrative run from an earlier version, not a
+reference: a later run on 2026-12-15 gave a mean `vm_pu` deviation of 0.300 p.u.
+and `va_degree` 7.56 degrees on `1-LV-rural1--0-sw`. The size of the deviation
+depends on the free `qsG` dispatch the solver picks (see below), so compare
+the pattern, not the digits.
+
 ```
 Detailed comparison:
                     net   element  variable  mean_abs   max_abs      rmse   std_abs  worst_index  solver_converged  vm_pu_close

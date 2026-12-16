@@ -4,6 +4,7 @@
 
 """Multi-period DC OPF: linearised power flow plus limits."""
 
+from potpourri.models.ignored_inputs import warn_if_grid_code_is_ignored
 from potpourri.models_multi_period.DC_multi_period import DC_multi_period
 from potpourri.models_multi_period.OPF_multi_period import OPF_multi_period
 
@@ -45,6 +46,9 @@ class DCOPF_multi_period(DC_multi_period, OPF_multi_period):
                 reactive power, so its limit is a real-power bound with no
                 current-versus-MVA distinction to make.
         """
+        warn_if_grid_code_is_ignored(
+            self.net, "DCOPF_multi_period", "has no reactive power"
+        )
         OPF_multi_period.add_OPF(self, **kwargs)
 
         # --- line power limits (DC: lossless, check sending end only) ---

@@ -248,7 +248,9 @@ opf-potpourri` is unaffected — the submodule is not part of the PyPI package.
 ```bash
 ruff check .                          # lint
 ruff format .                         # format
-pytest -m "not integration"           # unit tests (no solver required)
+pytest -m "not integration"           # skips tests that need a remote solver (NEOS) or network access;
+                                      # local IPOPT/GLPK tests are skipped with a reason if the
+                                      # executable is missing, and run otherwise
 pytest                                # all tests (integration tests need IPOPT)
 ```
 

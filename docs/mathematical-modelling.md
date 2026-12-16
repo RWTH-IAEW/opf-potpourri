@@ -336,17 +336,40 @@ $$
 p_w^2 + q_w^2 \ge \left(S_w^\text{min}\right)^2 y_w, \quad w \in \mathcal{G}_s^{HC}
 $$
 
-The big-M structure forces $p_w = q_w = 0$ whenever $y_w = 0$.
+The big-M structure forces $p_w = q_w = 0$ whenever $y_w = 0$. The model adds the implied linear gates
+$|p_w|, |q_w| \le S_w^\text{max} y_w$ as well, because the quadratic form is degenerate at $y_w = 0$
+(an interior-point solver would otherwise leave about $10^{-4}$ p.u. of power at a deselected site).
 
 ### 5.3  Grid-code Q-curve (simplified)
 
-A simplified version of the grid-code constraint is used for HC:
+A simplified version of the grid-code constraint is used for HC. The Q(P) shelves are the widest
+capacitive and inductive values of the default grid code (VDE-AR-N 4120):
 
 $$
--0.41\, p_w \le q_w \le 0.48\, p_w, \quad w \in \mathcal{G}_s^{HC}
+\underline{\kappa}\, p_w \le q_w \le \overline{\kappa}\, p_w, \quad
+\overline{\kappa} = 0.484322,\; \underline{\kappa} = -0.410775, \quad w \in \mathcal{G}_s^{HC}
 $$
 
-Combined with a linear Q–V characteristic identical to Section 4.5.
+and the Q–V characteristic is replaced by two straight lines in the bus voltage $v_b$ of the candidate:
+
+$$
+q_w \le (\overline{m}\, v_b + \overline{c})\, p_w, \qquad
+q_w \ge (\underline{m}\, v_b + \underline{c})\, p_w .
+$$
+
+The **upper line** passes through the two ends of the upper ramp of the capability area
+(variant 0): $(V_3, \overline{\kappa})$ and $(V_4, -0.227902)$ with $V_3 = 120/110$ and $V_4 = 127/110$ p.u.,
+so $\overline{m} = (-0.227902 - 0.484322)/(V_4 - V_3)$ and $\overline{c} = \overline{\kappa} - \overline{m} V_3$.
+Together with the shelf $q_w \le \overline{\kappa}\, p_w$ it reproduces the documented upper boundary
+exactly between $V_1$ and $V_4$ (shelf below $V_3$, ramp above); beyond $V_4$ the line keeps falling instead
+of staying at $-0.227902$, which is slightly conservative.
+The **lower line** passes through the ends of the lower ramp of the widest inductive variant (variant 2):
+$(V_1, 0.328684)$ and $(V_2, -0.410775)$ with $V_1 = 96/110$ and $V_2 = 103/110$ p.u.; with the shelf
+$q_w \ge \underline{\kappa}\, p_w$ it is exact above $V_1$ and slightly conservative below it.
+Earlier versions anchored both lines at the wrong breakpoints ($V_1 \ldots V_3$ instead of the ramp
+ends), which allowed up to $0.5\,P_n$ more capacitive reactive power than the grid code near $V_4$ and
+$0.31\,P_n$ less inductive absorption in the normal range; the single-period model also used the rounded
+constants $0.48 / -0.41$, now identical to the multi-period model.
 
 ### 5.4  Objective
 
@@ -400,19 +423,19 @@ $$
 **SOC bound**
 
 $$
-E_b^\text{min} \le e_{b,t} \le E_b^\text{max}, \quad t > t_0
+E_b^\text{min} \le e_{b,t} \le E_b^\text{max}, \quad t \ge t_0
 $$
 
-**Initial SOC**
+**Initial SOC** (the state before the first step, a parameter rather than a variable)
 
 $$
-e_{b,t_0} = 0.5\, E_b^\text{max}
+e_{b,\text{init}} = 0.5\, E_b^\text{max}
 $$
 
-**SOC dynamics**
+**SOC dynamics**, with $e_{b,t-1} := e_{b,\text{init}}$ at $t = t_0$
 
 $$
-e_{b,t} = e_{b,t-1} + \Delta t \cdot \frac{\eta_b\, p_{b,t}^\text{bat}}{C_b}, \quad t > t_0
+e_{b,t} = e_{b,t-1} + \Delta t \cdot \frac{\eta_b\, p_{b,t}^\text{bat}}{C_b}, \quad t \ge t_0
 $$
 
 where $\eta_b$ is the round-trip efficiency and $C_b$ is the capacity in MWh.
@@ -458,11 +481,15 @@ Curtailment is modelled implicitly: the optimizer may dispatch below the availab
 
 ### 7.4  Wind Power (`Windpower_multi_period`)
 
-Wind generators support the same grid-code Q-curve as the single-period case (Section 4.5), replicated for each time step $t$.  For hosting-capacity analyses the binary variable $y_{w,t} \in \{0,1\}$ and the apparent-power big-M constraints of Section 5 are also replicated per $t$:
+Wind generators support the same grid-code Q-curve as the single-period case (Section 4.5), replicated for each time step $t$.  For hosting-capacity analyses the selection $y_w \in \{0,1\}$ and the installed squared rating $S_w^2$ are decided **once per candidate** (a plant is built once), while the dispatch $p_{w,t}, q_{w,t}$ varies per time step $t$:
 
 $$
-p_{w,t}^2 + q_{w,t}^2 \le \left(S_{w,t}^\text{max}\right)^2 y_{w,t}, \quad w \in \mathcal{G}_s^{HC},\ t \in \mathcal{T}_\text{sim}
+S_w^2 \le \left(S_w^\text{max}\right)^2 y_w, \qquad
+p_{w,t}^2 + q_{w,t}^2 \le S_w^2, \qquad
+|p_{w,t}|,\ |q_{w,t}| \le S_w^\text{max}\, y_w, \qquad w \in \mathcal{G}_s^{HC},\ t \in \mathcal{T}_\text{sim}
 $$
+
+The last (linear) pair makes the power of a deselected site exactly zero; the quadratic limits alone are degenerate at $y_w = 0$ and let an interior-point solver leave about $10^{-4}$ p.u. there.
 
 ---
 

@@ -9,7 +9,10 @@ Adds full AC equations with voltage magnitudes over time.
 
 import numpy as np
 
-from potpourri.models.basemodel import branch_charging_admittance
+from potpourri.models.basemodel import (
+    branch_charging_admittance,
+    shunt_rated_voltage_factor,
+)
 from potpourri.models.incidence import cached_incidence
 from potpourri.models.shunt_control import shunt_control_terms
 import pyomo.environ as pyo
@@ -36,13 +39,16 @@ class AC_multi_period(Basemodel_multi_period):
         super().__init__(net, toT, fromT, pf)
 
         self.BB_data = (
-            -self.net.shunt.q_mvar * self.net.shunt.step / self.baseMVA
+            -self.net.shunt.q_mvar
+            * self.net.shunt.step
+            * shunt_rated_voltage_factor(self.net)
+            / self.baseMVA
         )
 
         # line and transformer admittances
         r = self.net._ppc["branch"][:, 2].real
         x = self.net._ppc["branch"][:, 3].real
-        y = branch_charging_admittance(self.net._ppc["branch"])
+        y = branch_charging_admittance(self.net._ppc["branch"], net=self.net)
         gt_ik = r / (r**2 + x**2)
         bt_ik = -x / (r**2 + x**2)
         BiiT = bt_ik + y.imag / 2

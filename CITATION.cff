@@ -4,8 +4,8 @@ message: >-
   If you use this software, please cite it using the metadata in this file.
 type: software
 license: MIT
-version: "0.10.3"
-date-released: "2026-11-29"
+version: "0.11.0"
+date-released: "2026-12-16"
 repository-code: "https://github.com/RWTH-IAEW/opf-potpourri"
 url: "https://github.com/RWTH-IAEW/opf-potpourri"
 identifiers:
@@ -18,7 +18,7 @@ abstract: >-
   potpourri is a Python library for multi-period Optimal Power Flow (OPF) in
   distribution grids. It wraps Pyomo for optimisation modelling over
   pandapower network objects, supporting AC/DC power-flow formulations and
-  flexible resources such as batteries, electric vehicles, heat pumps,
+  flexible resources such as batteries, heat pumps,
   photovoltaic systems, and wind generators.
 keywords:
   - optimal power flow

@@ -6,6 +6,7 @@
 
 import numpy as np
 import pyomo.environ as pyo
+from potpourri.models.ignored_inputs import warn_if_grid_code_is_ignored
 from potpourri.models.DC import DC
 from potpourri.models.OPF import OPF
 
@@ -41,6 +42,9 @@ class DCOPF(DC, OPF):
                 to preserve previous behaviour.
             **kwargs: Forwarded to :meth:`OPF.add_OPF`.
         """
+        warn_if_grid_code_is_ignored(
+            self.net, "DCOPF", "has no reactive power"
+        )
         super().add_OPF(**kwargs)
 
         # --- line power limits (check sending end; DC is approximately

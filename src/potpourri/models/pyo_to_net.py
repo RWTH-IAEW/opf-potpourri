@@ -11,12 +11,18 @@ ordinary pandapower tooling.
 
 import numpy as np
 import pandas as pd
+import pyomo.environ as pyo
 
 # pandapower 3.5 dropped clear_result_tables from the top-level namespace;
 # pandapower.toolbox carries it on every version we support.
 from pandapower.toolbox import clear_result_tables
 
+from potpourri.models.bus_labels import restore_caller_bus_labels
 from potpourri.models.oltc import tap_result_columns
+from potpourri.models.sgen_labels import (
+    restore_caller_sgen_labels,
+    use_model_sgen_positions,
+)
 from potpourri.models.shunt_control import shunt_result_columns
 
 
@@ -37,6 +43,10 @@ def pyo_sol_to_net_res(net, model):
         net: pandapower network whose res_* tables will be populated.
         model: solved Pyomo ConcreteModel.
     """
+    # The writers address sgens by model position; the caller's labels are
+    # given back once everything is written.
+    use_model_sgen_positions(net)
+
     if _is_hc(model):
         for w in model.WIND_HC:
             net.sgen.at[w, "p_mw"] = (
@@ -53,12 +63,16 @@ def pyo_sol_to_net_res(net, model):
     _generation_results_to_net(net, model)
     _sgen_results_to_net(net, model)
     _load_results_to_net(net, model)
+    _storage_results_to_net(net, model)
     _trafo_results_to_net(net, model)
     _shunt_results_to_net(net, model)
     bus_pq = _get_bus_power_results(net)
     net.res_bus.p_mw = bus_pq[:, 0]
     if _is_ac(model):
         net.res_bus.q_mvar = bus_pq[:, 1]
+
+    restore_caller_sgen_labels(net)
+    restore_caller_bus_labels(net)
 
 
 def _bus_voltage_results_to_net(net, model):
@@ -100,8 +114,8 @@ def _bus_voltage_results_to_net(net, model):
 def _get_bus_power_results(net):
     """Aggregate element powers onto their buses.
 
-    Sums load, sgen, gen, ext_grid and shunt results per bus, so `res_bus.p_mw`
-    reports the net injection there.
+    Sums load, storage, sgen, gen, ext_grid and shunt results per bus, so
+    `res_bus.p_mw` reports the net injection there.
 
     Args:
         net: The network to write results into.
@@ -111,7 +125,7 @@ def _get_bus_power_results(net):
     """
     bus_pq = np.zeros(shape=(len(net["bus"].index), 2), dtype=np.float64)
 
-    elements = ["load", "sgen", "gen", "ext_grid", "shunt"]
+    elements = ["load", "storage", "sgen", "gen", "ext_grid", "shunt"]
 
     b = []
     p = []
@@ -287,6 +301,41 @@ def _line_results_to_net(net, model):
         )
 
 
+def write_in_service_generation_rows(
+    net, element, active_power_mw, reactive_power_mvar
+):
+    """Fill `net.res_<element>` for `ext_grid` or `gen` rows.
+
+    The model holds only the in-service rows (in table order). The result
+    table gets one row per element of `net.<element>`; an out-of-service
+    element reports 0.0 MW and 0.0 MVAr, like pandapower.
+
+    Args:
+        net: The network to write results into.
+        element: `"ext_grid"` or `"gen"`.
+        active_power_mw: Generation-positive active power of the in-service
+            elements, in MW, in table order.
+        reactive_power_mvar: Same for reactive power in MVAr, or None for a
+            model without reactive power (the column is then left at 0.0).
+    """
+    result_name = "res_" + element
+    columns = list(net[result_name].columns)
+    full_table = pd.DataFrame(
+        0.0, index=net[element].index, columns=columns, dtype=float
+    )
+    in_service_labels = []
+    for label in net[element].index:
+        if bool(net[element].at[label, "in_service"]):
+            in_service_labels.append(label)
+    for position, label in enumerate(in_service_labels):
+        if position >= len(active_power_mw):
+            break
+        full_table.at[label, "p_mw"] = active_power_mw[position]
+        if reactive_power_mvar is not None:
+            full_table.at[label, "q_mvar"] = reactive_power_mvar[position]
+    net[result_name] = full_table
+
+
 def _generation_results_to_net(net, model):
     """Write the external-grid dispatch into `net.res_ext_grid`.
 
@@ -307,11 +356,13 @@ def _generation_results_to_net(net, model):
         # rather than assuming pg/qg dicts have contiguous integer keys.
         keys = [k for k in G_keys if ord[0] <= k < ord[1]]
         keys.sort()
-        net["res_" + gen].p_mw = [pg[k] * base for k in keys]
+        active_power_mw = [pg[k] * base for k in keys]
+        reactive_power_mvar = None
         if qg is not None:
-            net["res_" + gen].q_mvar = [qg[k] * base for k in keys]
-
-        net["res_" + gen].set_index(net[gen].index, inplace=True)
+            reactive_power_mvar = [qg[k] * base for k in keys]
+        write_in_service_generation_rows(
+            net, gen, active_power_mw, reactive_power_mvar
+        )
 
     net.res_gen.va_degree = net.res_bus.va_degree[net.gen.bus].values
     net.res_gen.vm_pu = net.res_bus.vm_pu[net.gen.bus].values
@@ -346,6 +397,41 @@ def _load_results_to_net(net, model):
     net.res_load["p_mw"] = net.res_load["p_mw"].fillna(
         net.load["p_mw"] * net.load["scaling"] * net.load["in_service"]
     )
+
+
+def _storage_results_to_net(net, model):
+    """Write the storage dispatch into `net.res_storage`.
+
+    Sign convention: load-positive, as in pandapower. `p_mw` is charging
+    minus discharging power (positive while charging), `q_mvar` is positive
+    when the unit consumes reactive power. Out-of-service storages get zero.
+
+    Args:
+        net: The network to write results into.
+        model: The solved Pyomo model to read.
+
+    Returns:
+        None. `net.res_storage` is filled in place.
+    """
+    net.res_storage = pd.DataFrame(
+        0.0,
+        columns=["p_mw", "q_mvar"],
+        index=net.storage.index,
+        dtype=float,
+    )
+    base_mva = model.baseMVA.value
+    for storage_index in model.STOR:
+        charge_minus_discharge_pu = pyo.value(model.pSTOR[storage_index])
+        net.res_storage.at[storage_index, "p_mw"] = (
+            charge_minus_discharge_pu * base_mva
+        )
+        if _is_ac(model):
+            reactive_pu = model.qSTOR[storage_index].value
+            if reactive_pu is None:
+                reactive_pu = 0.0
+            net.res_storage.at[storage_index, "q_mvar"] = (
+                reactive_pu * base_mva
+            )
 
 
 def _sgen_results_to_net(net, model):

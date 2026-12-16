@@ -145,7 +145,11 @@ On a horizon the global MINLP of SimBench-sized networks is slow (Gurobi
 finds incumbents fast but needs many minutes to prove optimality even for
 one step of a 15-bus feeder); `solve_oltc_round_and_fix` is the practical
 default there and reports the relaxed objective as a bound in
-`mp.rounding_info`.
+`mp.rounding_info`. If the problem with the rounded taps is not optimal (the
+rounded schedule violates a limit, for instance a very narrow voltage band),
+the method issues a `UserWarning`, sets `net.res_*` to NaN and records
+`mp.rounding_info["rounded_solve_optimal"] = False`; the returned results
+carry the non-optimal status.
 
 ---
 

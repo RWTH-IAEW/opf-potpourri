@@ -144,6 +144,7 @@ import pyomo.environ as pyo
 from potpourri.models.basemodel import (
     Basemodel,
     branch_charging_admittance,
+    shunt_rated_voltage_factor,
 )
 from potpourri.models.incidence import (
     cached_incidence,
@@ -209,7 +210,10 @@ class AC(Basemodel):
         super().__init__(net)
 
         self.BB_data = (
-            -self.net.shunt.q_mvar * self.net.shunt.step / self.baseMVA
+            -self.net.shunt.q_mvar
+            * self.net.shunt.step
+            * shunt_rated_voltage_factor(self.net)
+            / self.baseMVA
         )
 
         # --- line and transformer admittances (symmetric π model) ---
@@ -226,7 +230,7 @@ class AC(Basemodel):
         # made the model disagree with pandapower's own power flow.
         r = self.net._ppc["branch"][:, 2].real
         x = self.net._ppc["branch"][:, 3].real
-        y = branch_charging_admittance(self.net._ppc["branch"])
+        y = branch_charging_admittance(self.net._ppc["branch"], net=self.net)
         gt_ik = r / (r**2 + x**2)  # series conductance g
         bt_ik = -x / (r**2 + x**2)  # series susceptance b (b<0 inductive)
         BiiT = bt_ik + y.imag / 2  # self susceptance: b + b_c/2

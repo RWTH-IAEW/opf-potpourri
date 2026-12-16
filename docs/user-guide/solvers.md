@@ -10,6 +10,51 @@ opf.solve(solver='ipopt', print_solver_output=False)
 
 After a successful solve, `net.res_bus`, `net.res_line`, etc. are populated automatically (unless `to_net=False`).
 
+## Which IPOPT is used?
+
+Pyomo resolves the solver name `ipopt` to an executable itself, and it
+searches its configuration directory (`~/.pyomo/bin`, or
+`$PYOMO_CONFIG_DIR/bin` when that variable is set) **before** `PATH`. A link
+left in `~/.pyomo/bin` by an earlier installation therefore shadows the IPOPT
+of the active conda environment. Measured on this project's workstation:
+`~/.pyomo/bin/ipopt` pointed to IPOPT 3.14.6 while the environment provides
+3.14.20.
+
+`potpourri` does not change this choice or any solver option, but it reports
+it:
+
+```python
+from potpourri.solver_environment import check_ipopt_environment
+
+environment = check_ipopt_environment()
+print(environment.executable_path, environment.version_text)
+```
+
+- The first `solve(solver="ipopt")` of a process runs the check once and
+  emits a `UserWarning` if the resolved IPOPT is older than the documented
+  3.14.20 (`potpourri.solver_environment.DOCUMENTED_IPOPT_VERSION`).
+  `import potpourri` itself starts nothing. Set `POTPOURRI_SKIP_SOLVER_CHECK=1`
+  to switch the check off.
+- With `logger.enable("potpourri")` the resolved path and version are logged.
+- The pytest header shows the same line (`IPOPT: <path> (<version>)`).
+
+To use the environment's IPOPT, point `PYOMO_CONFIG_DIR` at an empty
+directory (nothing in your home directory has to change):
+
+```bash
+export PYOMO_CONFIG_DIR="$(mktemp -d)"   # no bin/ipopt in it, Pyomo falls back to PATH
+which ipopt && ipopt --version           # the environment's IPOPT
+```
+
+### Running the tests without solvers
+
+`pytest -m "not integration"` deselects only the tests that need a remote
+solver or network access (NEOS). Tests that need a local solver (IPOPT, GLPK)
+still run when the executable exists. When it does not, Pyomo raises
+`No executable found for solver ...`; `tests/conftest.py` reports exactly that
+error as a **skip with the reason**, never as a pass. Any other error, also
+one from a solver that is installed but fails, remains a failure.
+
 ### Multi-period: the solve is warm-started
 
 `solve()` seeds every state variable from a pandapower power flow at each time
@@ -92,15 +137,15 @@ outside `model.T`.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `solver` | `str` | `'ipopt'` | Solver name: `'ipopt'`, `'glpk'`, `'cbc'`, `'gurobi'`, `'gurobi_direct_minlp'`, `'mindtpy'`, or `'neos'` |
-| `print_solver_output` | `bool` | `False` | Stream solver log to stdout |
+| `print_solver_output` | `bool` | `False` single-period, **`True` multi-period** | Stream solver log to stdout. The multi-period `solve()` prints the log by default; pass `False` to silence it |
 | `to_net` | `bool` \| `int` | `True` | Write solution back to `net.res_*` DataFrames. Multi-period: `True` writes the last time step, an `int` writes that step |
 | `warm_start` | `bool` | `True` | Multi-period only: seed every state variable from a per-step power flow before solving |
 | `load_solutions` | `bool` | `True` | Load variable values from solver into Pyomo model |
-| `time_limit` | `int` | `600` | Wall-clock time limit in seconds. Honoured by `mindtpy` and by `gurobi*` (sent as `TimeLimit`); **ignored by IPOPT, GLPK and CBC** |
+| `time_limit` | `float` | `None` single-period, `600` multi-period | Wall-clock time limit in seconds. Honoured by `mindtpy` and by `gurobi*` (sent as `TimeLimit`), which keep 600 s when single-period `None` is passed. The single-period `solve()` also hands it to IPOPT as `max_wall_time` (IPOPT 3.14 or newer); the multi-period `solve()` does **not** pass it to IPOPT. GLPK and CBC ignore it |
 | `max_iter` | `int` | `None` | Maximum solver iterations (sent as `max_iter`, or as `IterationLimit` for `gurobi*`) |
 | `mip_solver` | `str` | `'gurobi'` | MIP sub-solver for `mindtpy` |
 | `init_strategy` | `str` | `'rNLP'` | Initialisation strategy for `mindtpy` |
-| `neos_opt` | `str` | `'ipopt'` | Solver requested from the NEOS server |
+| `neos_opt` | `str` | `'ipopt'` single-period, `'bonmin'` multi-period | Solver requested from the NEOS server |
 
 ## Local solvers
 
@@ -159,7 +204,7 @@ Measured on SimBench `1-LV-rural1--0-sw` (15 buses) with a 120 s limit, Gurobi 1
 | Model | `gurobi_direct_minlp` | `mindtpy` | IPOPT |
 |-------|----------------------|-----------|-------|
 | ACOPF (continuous) | same optimum as IPOPT, but runs into the time limit proving global optimality | — | optimal in 0.1 s |
-| HC_ACOPF (14 binaries) | `optimal` in 1.6 s | `optimal` in 0.9 s, same objective | — (integer variables) |
+| HC_ACOPF (14 binaries) | `optimal` in 1.6 s | `optimal` in 0.9 s, same objective (an independent re-run on 2026-12-15 ended `feasible` in 0.6 s with the same objective 0.160893, as expected for a local method) | — (integer variables) |
 | ACOPF_multi_period, discrete tap (24 steps) | `maxTimeLimit` after 122 s, objective `0.283`, no better than the fixed tap | — | `solve_oltc_round_and_fix`: optimal in 2.4 s, objective `0.00242` (relaxation `0.00237`) |
 
 Rules of thumb: use **IPOPT** for continuous AC OPF — Gurobi finds the same optimum but burns the rest of the budget closing the global gap. Use **`gurobi_direct_minlp`** once integer variables are present; `mindtpy` solved the hosting-capacity instance as well, but outer approximation is only a local method here. For discrete taps over a horizon, `solve_oltc_round_and_fix` was faster and far better than the global solver's incumbent within the budget. Always pass `time_limit`, and check `termination_condition`: `maxTimeLimit` means the incumbent is feasible but not proven globally optimal.
@@ -228,4 +273,12 @@ print(opf.results.solver.termination_condition)   # TerminationCondition.optimal
 print(pyo.value(opf.model.obj))                    # objective value
 ```
 
-If the solve is **infeasible** or the solver **times out**, `to_net` mapping is skipped and a warning is printed. Increase `time_limit` or relax constraints if this happens.
+If the solve is **infeasible** or the solver **times out** or hits its iteration limit, `solve()` does not raise: it returns the solver results as before, but
+
+- it emits a `UserWarning` naming the termination condition (the library logger is silenced by default, so a log line alone would go unnoticed);
+- with `to_net=True` (single period) or any `to_net` other than `False` (multi-period) it sets every numeric value in the `net.res_*` tables to NaN. The tables keep their index and columns, so reading them does not fail, but they no longer show the base-case power flow or the dispatch of an earlier solve as if it answered the new problem. With `to_net=False` the tables are left untouched;
+- the variable values on `opf.model` are the solver's last iterate and are **not** a valid dispatch.
+
+`opf.validate_solution()` keeps reporting such a state as FAIL or INCOMPLETE. Increase `time_limit` or `max_iter`, or relax constraints, if this happens.
+
+A single-period network with an energised island that has no reference bus (no external grid or slack generator, but in-service loads or generators) is rejected by `solve()` with a `ValueError`; the single-period model used to report such a network as optimal with arbitrary voltages.

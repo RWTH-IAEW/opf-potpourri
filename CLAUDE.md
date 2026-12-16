@@ -16,13 +16,16 @@ pip install -e .
 
 The conda environment installs IPOPT 3.14.20, GLPK 5.0 and the `gurobipy` bindings. CBC and a Gurobi licence are separate installs. The Dockerfile shows how to compile IPOPT 3.14.20 from source.
 
+**Which IPOPT runs:** Pyomo searches `~/.pyomo/bin` (or `$PYOMO_CONFIG_DIR/bin`) *before* `PATH`, so a stale link there shadows the environment's IPOPT (seen: 3.14.6 vs 3.14.20). the first IPOPT `solve()` warns if the resolved IPOPT is older than 3.14.20 (`potpourri.solver_environment`); run tests and scripts with `PYOMO_CONFIG_DIR` pointing at an empty directory to force the environment's IPOPT. Never modify `~/.pyomo`.
+
 ## Development Commands
 
 ```bash
 ruff check .              # lint
 ruff format .             # format
 pytest                    # run all tests
-pytest -m "not integration"   # skip tests needing a remote solver or network access; local IPOPT/GLPK tests still run
+pytest -m "not integration"   # skip tests needing a remote solver or network access; local IPOPT/GLPK tests still run,
+                              # and are skipped with a reason (not failed) if the executable is missing
 ```
 
 ## Architecture

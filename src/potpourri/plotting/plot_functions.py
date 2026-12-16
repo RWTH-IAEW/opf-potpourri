@@ -8,9 +8,21 @@ Plotting utilities for pandapower networks and OPF results (wind HC,
 PQ/QU grid codes, generation bars).
 """
 
+from dataclasses import dataclass
+import copy
+
 import pandapower as pp
 import numpy as np
 import matplotlib.pyplot as plt
+
+from potpourri.models.bus_labels import (
+    caller_bus_label_of_model_bus,
+    res_bus_by_model_bus,
+)
+from potpourri.technologies.q_control import (
+    hosting_capacity_q_bounds,
+    hosting_capacity_qu_lines,
+)
 
 
 def set_plt_config():
@@ -88,6 +100,50 @@ def set_plt_config():
     return config
 
 
+def caller_bus_labels_of_model_buses(net, model_buses):
+    """Translate model bus numbers into the labels of `net.res_bus`.
+
+    A single-period model keeps `net.bus` and the `bus` columns of its
+    element tables in its own `0..n-1` numbering, while `net.res_bus` is
+    indexed by the caller's labels (`potpourri.models.bus_labels`). Use this
+    before reading `net.res_bus` for a bus taken from an element table.
+
+    Args:
+        net: The model's network copy (for example `opf.net`).
+        model_buses: Iterable of model bus numbers.
+
+    Returns:
+        List of `net.res_bus` index labels, in the order of `model_buses`.
+        The numbers are returned unchanged when the network carries no bus
+        origin (multi-period models, or networks that were not relabelled).
+    """
+    label_of_model_bus = caller_bus_label_of_model_bus(net)
+    labels = []
+    for model_bus in model_buses:
+        if len(label_of_model_bus) == 0:
+            labels.append(model_bus)
+        else:
+            labels.append(label_of_model_bus[int(model_bus)])
+    return labels
+
+
+def _copy_with_model_numbered_res_bus(net):
+    """Return a copy of `net` whose `res_bus` uses the model bus numbers.
+
+    The pandapower plot helpers look up bus geodata and element buses by the
+    model numbers, so they need `res_bus` in that numbering as well.
+
+    Args:
+        net: The model's network copy.
+
+    Returns:
+        A deep copy; `net` itself is not changed.
+    """
+    net_copy = copy.deepcopy(net)
+    net_copy.res_bus = res_bus_by_model_bus(net_copy)
+    return net_copy
+
+
 def plot_wind_potential(net):
     """Network map with markers scaled by wind potential.
 
@@ -116,7 +172,8 @@ def plot_wind_hc_results(nets, offset=None):
     # get maximum wind generation from all wind generator from all nets
     max_wind_gen = max([net.sgen[net.sgen.wind_hc].p_mw.max() for net in nets])
     figs = []
-    for net in nets:
+    for caller_net in nets:
+        net = _copy_with_model_numbered_res_bus(caller_net)
         wind_index = net.sgen[net.sgen.wind_hc].index
         sgen_wind_bus = net.sgen.bus[wind_index]
         sgen_wind_p = net.res_sgen.p_mw[wind_index]
@@ -200,6 +257,7 @@ def _create_sgen_load_trace(net):
 
 def plot_wind_hc_sgens_loads(net):
     """Plot wind HC generators, other sgens, and loads on the network map."""
+    net = _copy_with_model_numbered_res_bus(net)
     sgen_trace, load_trace = _create_sgen_load_trace(net)
 
     sgen_wind = net.sgen[net.sgen.wind_hc]
@@ -434,19 +492,77 @@ def plot_qu_gridcodes():
     plt.show()
 
 
+@dataclass
+class HostingCapacityQuEnvelope:
+    """Corner points of the Q(U) envelope drawn by `plot_qu_res`.
+
+    All voltages are in p.u. and all `Q/P` ratios are dimensionless
+    (generator-positive: positive is capacitive).
+
+    Attributes:
+        q_max: Flat upper shelf of `Q/P`.
+        q_min: Flat lower shelf of `Q/P` (negative).
+        upper_shelf_left_at_pu: Voltage at which the upper ramp line falls
+            below the upper shelf.
+        lower_shelf_reached_at_pu: Voltage at which the lower ramp line
+            reaches the lower shelf.
+        upper_ratio_at_1p1_pu: Upper ramp line evaluated at 1.1 p.u.
+        lower_ratio_at_0p9_pu: Lower ramp line evaluated at 0.9 p.u.
+    """
+
+    q_max: float
+    q_min: float
+    upper_shelf_left_at_pu: float
+    lower_shelf_reached_at_pu: float
+    upper_ratio_at_1p1_pu: float
+    lower_ratio_at_0p9_pu: float
+
+
+def hosting_capacity_qu_envelope(grid_code=None):
+    """Compute the Q(U) envelope of the hosting-capacity check for plotting.
+
+    The numbers come from
+    [`hosting_capacity_qu_lines`][potpourri.technologies.q_control.hosting_capacity_qu_lines]
+    and
+    [`hosting_capacity_q_bounds`][potpourri.technologies.q_control.hosting_capacity_q_bounds],
+    so the plot shows exactly the constraints the model uses.
+
+    Args:
+        grid_code: A grid code, a registry name or `None` for the default
+            (VDE-AR-N 4120).
+
+    Returns:
+        A `HostingCapacityQuEnvelope`.
+    """
+    lines = hosting_capacity_qu_lines(grid_code)
+    q_max, q_min = hosting_capacity_q_bounds(grid_code)
+    upper_shelf_left_at_pu = (
+        q_max - lines.upper_intercept
+    ) / lines.upper_slope_per_pu
+    lower_shelf_reached_at_pu = (
+        q_min - lines.lower_intercept
+    ) / lines.lower_slope_per_pu
+    return HostingCapacityQuEnvelope(
+        q_max=q_max,
+        q_min=q_min,
+        upper_shelf_left_at_pu=upper_shelf_left_at_pu,
+        lower_shelf_reached_at_pu=lower_shelf_reached_at_pu,
+        upper_ratio_at_1p1_pu=lines.upper_slope_per_pu * 1.1
+        + lines.upper_intercept,
+        lower_ratio_at_0p9_pu=lines.lower_slope_per_pu * 0.9
+        + lines.lower_intercept,
+    )
+
+
 def plot_qu_res(nets, labels=None):
     """Scatter of Q/V operating points across networks.
 
     Scatter plot of Q/V operating points for HC and regular wind generators
     across nets.
     """
-    # values for variant 1
-    m_qu = (0.48 + 0.23) / (96 - 103) * 110
-    m_qu_min = (0.33 + 0.41) / (96 - 103) * 110
-    qu_min = -m_qu_min * 96 / 110 + 0.33
-    qu_max = -m_qu * 120 / 110 + 0.48
-    ymax = m_qu * 1.1 + qu_max
-    ymin = m_qu_min * 0.9 + qu_min
+    envelope = hosting_capacity_qu_envelope()
+    ymax = envelope.upper_ratio_at_1p1_pu
+    ymin = envelope.lower_ratio_at_0p9_pu
 
     plt.style.use("rwth-word")
     clrs = [
@@ -468,18 +584,27 @@ def plot_qu_res(nets, labels=None):
 
     fig, ax = plt.subplots()
     ax.fill_between(
-        [0.9, 103 / 110, 120 / 110, 1.1],
-        [0.48, 0.48, 0.48, ymax],
-        [ymin, -0.23, -0.23, -0.23],
+        [
+            0.9,
+            envelope.lower_shelf_reached_at_pu,
+            envelope.upper_shelf_left_at_pu,
+            1.1,
+        ],
+        [envelope.q_max, envelope.q_max, envelope.q_max, ymax],
+        [ymin, envelope.q_min, envelope.q_min, envelope.q_min],
         color=clrs[8],
         alpha=0.2,
     )
 
     ax.plot(
-        [0.9, 120 / 110, 1.1, 1.1], [0.48, 0.48, ymax, -0.23], color=clrs[8]
+        [0.9, envelope.upper_shelf_left_at_pu, 1.1, 1.1],
+        [envelope.q_max, envelope.q_max, ymax, envelope.q_min],
+        color=clrs[8],
     )  # Qmax(P)
     ax.plot(
-        [0.9, 0.9, 103 / 110, 1.1], [0.48, ymin, -0.23, -0.23], color=clrs[8]
+        [0.9, 0.9, envelope.lower_shelf_reached_at_pu, 1.1],
+        [envelope.q_max, ymin, envelope.q_min, envelope.q_min],
+        color=clrs[8],
     )  # Qmin(P)
 
     plt.xticks(np.arange(0.9, 1.1, 0.05))
@@ -495,7 +620,11 @@ def plot_qu_res(nets, labels=None):
         except Exception:
             p_mw = net.sgen.p_mw[sgens_to_plot].values
         line = ax.scatter(
-            net.res_bus.vm_pu[net.sgen.bus[sgens_to_plot]],
+            net.res_bus.vm_pu[
+                caller_bus_labels_of_model_buses(
+                    net, net.sgen.bus[sgens_to_plot]
+                )
+            ],
             net.res_sgen.q_mvar[sgens_to_plot].values / p_mw,
             color=clrs[i],
             marker=marker[0],
@@ -512,7 +641,9 @@ def plot_qu_res(nets, labels=None):
         except Exception:
             p_mw_wind = net.sgen.p_mw[sgen_wind].values
         ax.scatter(
-            net.res_bus.vm_pu[net.sgen.bus[sgen_wind]],
+            net.res_bus.vm_pu[
+                caller_bus_labels_of_model_buses(net, net.sgen.bus[sgen_wind])
+            ],
             net.res_sgen.q_mvar[sgen_wind].values / p_mw_wind,
             color=clrs[i + 1],
             marker=marker[1],

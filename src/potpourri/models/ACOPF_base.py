@@ -12,6 +12,8 @@ import pyomo.environ as pyo
 from loguru import logger
 
 from potpourri.models.AC import AC
+from potpourri.models.basemodel import PGLIB_CASE_KEY
+from potpourri.models.objective_guard import replace_active_objectives
 from potpourri.models.OPF import OPF
 from potpourri.technologies.q_control import (
     DEFAULT_P_RANGE_PU,
@@ -36,6 +38,48 @@ from potpourri.technologies.q_control import (
 # onshore"/"wind offshore", "Biomass_MV", "Hydro_MV", and the aggregated
 # "lv_RES" (low-voltage renewables lumped into one MV element).
 DEFAULT_PV_SGEN_TYPES = ("PV", "PV_MV", "pv")
+
+
+def _warn_about_zero_reactive_range(model):
+    """Warn about controllable sgens whose Q range is exactly zero.
+
+    The range collapses to zero when `min_q_mvar` and `max_q_mvar` are
+    missing and `q_mvar` is zero (see
+    `static_generation_reactive_power_limits`). Logged once per model
+    build and also emitted as a `UserWarning`.
+
+    Args:
+        model: Object whose `net` and `static_generation_data` hold the
+            sgen table and the per-unit limits just computed.
+    """
+    affected_labels = []
+    caller_labels = model.net.get("_potpourri_sgen_origin")
+    controllable = model.static_generation_data["controllable"]
+    max_q = model.static_generation_data["max_q"]
+    min_q = model.static_generation_data["min_q"]
+    for position in range(len(model.net.sgen)):
+        if not bool(controllable[position]):
+            continue
+        if not bool(model.net.sgen["in_service"].iloc[position]):
+            continue
+        if max_q[position] != 0.0:
+            continue
+        if min_q[position] != 0.0:
+            continue
+        if caller_labels is None:
+            affected_labels.append(model.net.sgen.index[position])
+        else:
+            affected_labels.append(caller_labels[position])
+    if len(affected_labels) == 0:
+        return
+    message = (
+        f"Controllable sgen(s) {affected_labels} have a reactive-power "
+        "range of exactly [0, 0] MVAr (min_q_mvar/max_q_mvar missing and "
+        "q_mvar = 0), so they cannot provide reactive power. Set "
+        "min_q_mvar and max_q_mvar on net.sgen to open the range."
+    )
+    logger.warning(message)
+    warnings.warn(message, UserWarning, stacklevel=3)
 
 
 class ACOPF(AC, OPF):
@@ -74,6 +118,14 @@ class ACOPF(AC, OPF):
 
         Populates static_generation_data['max_q'] and ['min_q'] (per-unit).
         Also calls static_generation_wind_var_q() for wind-specific Q limits.
+
+        A missing `min_q_mvar` / `max_q_mvar` (column absent or NaN) falls
+        back to the interval from -|q_mvar| to +|q_mvar|, i.e. the set
+        point. A controllable sgen with `q_mvar = 0` and no explicit limits
+        therefore gets the range [0, 0], i.e. it cannot provide reactive
+        power. This is a model convention (like the active-power fallback
+        to `p_mw`); a warning names the affected sgens so the range can be
+        set explicitly.
         """
         if "controllable" in self.net.sgen:
             self.static_generation_data["controllable"] = (
@@ -107,6 +159,7 @@ class ACOPF(AC, OPF):
 
         self.static_generation_wind_var_q()
         self.static_generation_data["type"] = self.net.sgen.type.values
+        _warn_about_zero_reactive_range(self)
 
     def generation_reactive_power_limits(self):
         """Read reactive power limits for external grid generators.
@@ -421,7 +474,10 @@ class ACOPF(AC, OPF):
                 (current-limit form, physically meaningful for distribution
                 conductors). ``"mva"`` enforces ``|S|² ≤ SLmax²`` (constant-MVA
                 limit, matches MATPOWER / PGLib-OPF). Defaults to ``"current"``
-                for backward compatibility.
+                for backward compatibility. A network from
+                `load_pglib_case` needs ``"mva"`` (see
+                `potpourri.benchmarks.pglib.PGLIB_OPF_OPTIONS`); with the
+                default `add_OPF` warns.
             free_slack_vm: When ``True`` (default), the slack-bus voltage
                 magnitude floats within ``[Vmin, Vmax]``. The reference angle
                 stays fixed. Set ``False`` to reproduce the legacy AC-PF
@@ -459,7 +515,9 @@ class ACOPF(AC, OPF):
                 constraints ``angmin ≤ δ_from − δ_to ≤ angmax`` using
                 ``net.line.angmin_degree`` / ``net.line.angmax_degree`` (and
                 the transformer equivalent if present). Defaults disabled to
-                preserve previous behaviour.
+                preserve previous behaviour. PGLib networks need ``True``
+                (see `potpourri.benchmarks.pglib.PGLIB_OPF_OPTIONS`); with
+                the default `add_OPF` warns that the limits are ignored.
             sgen_types: sgen ``type`` values treated as PV by ``pv_q_control``.
                 Defaults to :data:`DEFAULT_PV_SGEN_TYPES` (``("PV", "PV_MV",
                 "pv")``). Matching is exact, so a network whose sgens use other
@@ -609,6 +667,10 @@ class ACOPF(AC, OPF):
                 f"thermal_limit must be 'current' or 'mva', got "
                 f"{thermal_limit!r}"
             )
+
+        self._warn_if_benchmark_limits_not_enforced(
+            thermal_limit, angle_limits
+        )
 
         if thermal_limit == "current":
             # |S|^2 ≤ SLmax^2 · v^2 (i.e. |I| ≤ I_max). Physically meaningful
@@ -1661,6 +1723,40 @@ class ACOPF(AC, OPF):
                         model.psG[g] * (model.psG[g] - model.cpp_P_thresh[g])
                     )
 
+    def _warn_if_benchmark_limits_not_enforced(
+        self, thermal_limit, angle_limits
+    ):
+        """Warn when a PGLib network is solved without its published limits.
+
+        `load_pglib_case` marks its networks with `PGLIB_CASE_KEY`. PGLib's
+        rateA is a constant-MVA limit and its ANGMIN/ANGMAX are binding, but
+        `add_OPF` defaults to `thermal_limit="current"` (the limit scales with
+        $v^2$) and `angle_limits=False`. A solve with those defaults returns a
+        feasible optimum of a *relaxed* problem: branch flows can exceed
+        rateA (41 MVA on case39_epri__sad) and angle differences the file
+        limit (5.7 degrees on case118_ieee__sad), while the solver reports
+        success.
+
+        Args:
+            thermal_limit: The `thermal_limit` argument of `add_OPF`.
+            angle_limits: The `angle_limits` argument of `add_OPF`.
+        """
+        case_name = self.net.get(PGLIB_CASE_KEY)
+        if case_name is None:
+            return
+        if thermal_limit == "mva" and angle_limits:
+            return
+        warnings.warn(
+            "PGLib case %s is solved with thermal_limit=%r and "
+            "angle_limits=%r: the published rateA (constant MVA) and "
+            "ANGMIN/ANGMAX limits are not enforced as in the benchmark, so "
+            "the result can violate them although the solver reports "
+            "success. Use add_OPF(**PGLIB_OPF_OPTIONS) to honour them."
+            % (case_name, thermal_limit, angle_limits),
+            UserWarning,
+            stacklevel=3,
+        )
+
     def _add_branch_angle_limits(self):
         """Attach branch phase-angle-difference constraints to ``self.model``.
 
@@ -1689,12 +1785,12 @@ class ACOPF(AC, OPF):
             """
             angmin_col = "angmin_degree"
             angmax_col = "angmax_degree"
-            if (
-                angmin_col not in table.columns
-                or angmax_col not in table.columns
-            ):
-                return {}
-            valid = set(table.index)
+            table_has_bounds = (
+                angmin_col in table.columns and angmax_col in table.columns
+            )
+            valid = set()
+            if table_has_bounds:
+                valid = set(table.index)
             imp = self.net.get("impedance")
             n_line = len(self.net.line.index)
             has_imp_bounds = (
@@ -1704,6 +1800,8 @@ class ACOPF(AC, OPF):
                 and angmin_col in imp.columns
                 and angmax_col in imp.columns
             )
+            if not table_has_bounds and not has_imp_bounds:
+                return {}
             out = {}
             for ix in idx_set:
                 if ix in valid:
@@ -1792,7 +1890,12 @@ class ACOPF(AC, OPF):
 
         Minimises Σ (v[b] - 1)² over non-slack buses and
         Σ (v[b] - v_b0[b])² over slack buses.
+
+        Replaces any objective already on the model.
         """
+        replace_active_objectives(
+            self.model, "obj_v_deviation", helper_names=("vm",)
+        )
         self.model.vm = pyo.Param(
             self.model.B, initialize=self.bus_data["v_m"][self.model.B]
         )
@@ -1837,12 +1940,14 @@ class ACOPF(AC, OPF):
         `net.sgen`. Side effects on `self.model`: changes which
         variables are fixed, and adds an objective plus a constraint.
 
-        Calling this twice would add a second objective of the same
-        name, which Pyomo rejects -- build a new model instead.
+        Any other objective already on the model is replaced. Calling
+        this twice would add a second `obj_loading` objective, which
+        Pyomo rejects -- build a new model instead.
 
         Returns:
             None. The objective is reachable as `self.model.obj_loading`.
         """
+        replace_active_objectives(self.model, "obj_loading")
         for g in self.model.gG:
             self.model.pG[g].fix(self.model.PG[g])  # back to original dispatch
         for g in self.model.eG:
@@ -2000,8 +2105,10 @@ class ACOPF(AC, OPF):
     def add_reactive_power_flow_objective(self):
         """Set objective to minimise total squared reactive generation.
 
-        Minimises Σ qsG[g]² over all static generators.
+        Minimises Σ qsG[g]² over all static generators. Replaces any
+        objective already on the model.
         """
+        replace_active_objectives(self.model, "obj_reactive")
 
         @self.model.Objective(sense=pyo.minimize)
         def obj_reactive(model):

@@ -332,7 +332,7 @@ The "snapshot OPF" paradigm is useful for:
   – planning sensitivity scans across seasons, and
   – quick validation that operating constraints are met.
 
-For coupled multi-period optimisation with storage, EVs, or ramp
+For coupled multi-period optimisation with storage, heat pumps, or ramp
 constraints use ACOPF_multi_period in
 src/potpourri/models_multi_period/.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

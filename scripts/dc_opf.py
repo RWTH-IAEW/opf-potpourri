@@ -32,6 +32,7 @@ import pandapower as pp
 import pyomo.environ as pyo
 import simbench as sb
 
+from potpourri.models.bus_labels import caller_bus_label_of_model_bus
 from potpourri.models.DC import DC
 from potpourri.models.DCOPF import DCOPF
 
@@ -70,8 +71,11 @@ if __name__ == "__main__":
 
     print("Bus voltage angles — pandapower vs potpourri DC:")
     print(f"  {'Bus':>5}  {'pp (°)':>10}  {'pyo (°)':>10}  {'|diff|':>10}")
+    # pf.model.B holds model bus numbers (0..n-1); the pandapower reference
+    # is indexed by the caller's bus labels.
+    caller_label_of_model_bus = caller_bus_label_of_model_bus(pf.net)
     for b in pf.model.B:
-        pp_va = net.res_bus.va_degree.iloc[b]
+        pp_va = net.res_bus.va_degree.loc[caller_label_of_model_bus[b]]
         pyo_va = pyo.value(pf.model.delta[b]) * 180 / np.pi
         print(
             f"  {b:>5}  {pp_va:>10.4f}  {pyo_va:>10.4f}  "

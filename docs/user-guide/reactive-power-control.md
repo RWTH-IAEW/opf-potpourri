@@ -30,6 +30,11 @@ opf.solve(solver="ipopt")
 `ACOPF_multi_period` needs no keyword: it builds the same constraints from the
 `net.sgen` columns (see [Multi-period](#multi-period)).
 
+!!! note "Only the full AC OPF applies the grid code"
+    `net.sgen.var_q` and the Q(P)/Q(U) rules below exist in `ACOPF` and
+    `ACOPF_multi_period` only. `LPACOPF`, `DCOPF` and their multi-period
+    versions ignore the column and say so with a `UserWarning`.
+
 ## Rules and how to switch them on
 
 | Rule | Single-period `ACOPF.add_OPF` | Multi-period `ACOPF_multi_period` |

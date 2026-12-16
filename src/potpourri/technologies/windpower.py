@@ -19,6 +19,8 @@ from potpourri.technologies.q_control import (
     bus_voltage_range,
     check_var_q,
     compute_q_curves,
+    hosting_capacity_q_bounds,
+    hosting_capacity_qu_lines,
     resolve_grid_code,
 )
 from potpourri.technologies.sgens import Sgens_multi_period
@@ -40,8 +42,7 @@ from potpourri.technologies.sgens import Sgens_multi_period
 
 def _hc_q_bounds(code):
     """Return (max, min) Q/P for the simplified HC check of ``code``."""
-    q = code.vqu_q_max
-    return float(q[0].max()), float(q[1].min())
+    return hosting_capacity_q_bounds(code)
 
 
 # Defaults for the HC keyword arguments below.  Derived from the default
@@ -220,20 +221,14 @@ class Windpower_multi_period(Sgens_multi_period):
         self.SWmax_data = pd.Series(sw_max_mva / self.baseMVA, wind_hc_set)
         self.SWmin_data = pd.Series(sw_min_mva / self.baseMVA, wind_hc_set)
 
-        # Q(U) slopes from the selected grid code's characteristic.
-        # Slope from low-voltage to high-voltage point; intercepts at V3 and V1
+        # Q(U) lines from the selected grid code's characteristic: the two
+        # ramps of the widest variants (see hosting_capacity_qu_lines).
         code = resolve_grid_code(getattr(self, "grid_code", None))
-        x = code.vqu_v_points
-        y = code.vqu_q_max
-        hc_max, _hc_min = _hc_q_bounds(code)
-        # Narrowest capacitive / widest inductive variant is the last column.
-        last = y.shape[1] - 1
-        self.m_qu_max = (hc_max + abs(y[1, 0])) / (x[0, 0] - x[1, 0])
-        self.qu_max = -self.m_qu_max * x[1, 0] + hc_max
-        self.m_qu_min = (abs(y[0, last]) + abs(y[1, last])) / (
-            x[0, 0] - x[1, 0]
-        )
-        self.qu_min = -self.m_qu_min * x[0, 0] + y[0, last]
+        lines = hosting_capacity_qu_lines(code)
+        self.m_qu_max = lines.upper_slope_per_pu
+        self.qu_max = lines.upper_intercept
+        self.m_qu_min = lines.lower_slope_per_pu
+        self.qu_min = lines.lower_intercept
         return True
 
     def get_hc_acopf_parameters(self, model, net):
@@ -635,6 +630,67 @@ class Windpower_multi_period(Sgens_multi_period):
                 A Pyomo inequality expression.
             """
             return model.psG[w, t] ** 2 + model.qsG[w, t] ** 2 <= model.SW2[w]
+
+        @model.Constraint(model.WIND_HC, model.T)
+        def SW_p_gate_max(model, w, t):
+            r"""Linear gate $p_{w,t} \le S_{max,w} y_w$.
+
+            Implied by `hc_size_upper` and `SW_max`, but those are quadratic
+            and degenerate at $y_w = 0$: an interior-point solver may leave
+            about $10^{-4}$ p.u. of "ghost" dispatch at a deselected site,
+            which the objective counts as hosted. The linear gate forces zero.
+
+            Args:
+                model: The Pyomo model being extended.
+                w: Candidate index from `model.WIND_HC`.
+                t: Time step from `model.T`.
+
+            Returns:
+                A Pyomo inequality expression.
+            """
+            return model.psG[w, t] <= model.SWmax[w] * model.y[w]
+
+        @model.Constraint(model.WIND_HC, model.T)
+        def SW_p_gate_min(model, w, t):
+            r"""Linear gate $p_{w,t} \ge -S_{max,w} y_w$, see `SW_p_gate_max`.
+
+            Args:
+                model: The Pyomo model being extended.
+                w: Candidate index from `model.WIND_HC`.
+                t: Time step from `model.T`.
+
+            Returns:
+                A Pyomo inequality expression.
+            """
+            return model.psG[w, t] >= -model.SWmax[w] * model.y[w]
+
+        @model.Constraint(model.WIND_HC, model.T)
+        def SW_q_gate_max(model, w, t):
+            r"""Linear gate $q_{w,t} \le S_{max,w} y_w$, see `SW_p_gate_max`.
+
+            Args:
+                model: The Pyomo model being extended.
+                w: Candidate index from `model.WIND_HC`.
+                t: Time step from `model.T`.
+
+            Returns:
+                A Pyomo inequality expression.
+            """
+            return model.qsG[w, t] <= model.SWmax[w] * model.y[w]
+
+        @model.Constraint(model.WIND_HC, model.T)
+        def SW_q_gate_min(model, w, t):
+            r"""Linear gate $q_{w,t} \ge -S_{max,w} y_w$, see `SW_p_gate_max`.
+
+            Args:
+                model: The Pyomo model being extended.
+                w: Candidate index from `model.WIND_HC`.
+                t: Time step from `model.T`.
+
+            Returns:
+                A Pyomo inequality expression.
+            """
+            return model.qsG[w, t] >= -model.SWmax[w] * model.y[w]
 
         # Simplified HC Q-P bounds: the widest band the grid code offers
         @model.Constraint(model.WIND_HC, model.T)

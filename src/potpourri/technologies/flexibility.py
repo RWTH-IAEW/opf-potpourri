@@ -12,6 +12,7 @@ import pandas as pd
 import pyomo.environ as pyo
 from math import pi
 import numpy as np
+from potpourri.models.basemodel import shunt_rated_voltage_factor
 
 #: Seed used for device placement when the caller supplies neither *seed* nor
 #: *rng*. Fixed rather than random so that the shipped examples, the test suite
@@ -81,10 +82,43 @@ class Flexibility_multi_period:
 
         self.baseMVA = self.net.sn_mva
 
-        self.PD_data = self.net.profiles[("load", "p_mw")] / self.baseMVA
-        self.QD_data = self.net.profiles[("load", "q_mvar")] / self.baseMVA
+        # The absolute load profiles are `p_mw * relative profile`; pandapower
+        # and the single-period model additionally multiply by `scaling`.
+        # Columns of the profile are load labels.
+        active_profile_mw = self.net.profiles[("load", "p_mw")]
+        reactive_profile_mvar = self.net.profiles[("load", "q_mvar")]
+        active_scaling = self._load_scaling_of_columns(active_profile_mw)
+        reactive_scaling = self._load_scaling_of_columns(reactive_profile_mvar)
+        self.PD_data = active_profile_mw * active_scaling / self.baseMVA
+        self.QD_data = reactive_profile_mvar * reactive_scaling / self.baseMVA
 
-        self.GB_data = self.net.shunt.p_mw * self.net.shunt.step / self.baseMVA
+        self.GB_data = (
+            self.net.shunt.p_mw
+            * self.net.shunt.step
+            * shunt_rated_voltage_factor(self.net)
+            / self.baseMVA
+        )
+
+    def _load_scaling_of_columns(self, profile):
+        """Return the `net.load.scaling` factor of every profile column.
+
+        Args:
+            profile: Load profile table whose columns are load labels.
+
+        Returns:
+            List of factors (dimensionless) in column order; 1.0 for a
+            column that is not a load label or has no `scaling` column.
+        """
+        factors = []
+        has_scaling = "scaling" in self.net.load.columns
+        for load_label in profile.columns:
+            factor = 1.0
+            if has_scaling and load_label in self.net.load.index:
+                value = self.net.load.at[load_label, "scaling"]
+                if not pd.isna(value):
+                    factor = float(value)
+            factors.append(factor)
+        return factors
 
     def draw_placement(self, percentage):
         """Draw the buses that receive a device, from this device's generator.
@@ -111,6 +145,10 @@ class Flexibility_multi_period:
     # ``(model, b, t) -> expression`` so they are re-evaluated whenever the
     # balance is rebuilt, which is what lets a device attach after the
     # power-flow equations were first constructed.
+    #: Whether several objects of this class may share one model. Only the
+    #: battery merges the units of several groups into one set of components.
+    supports_several_groups = False
+
     _KCL_REAL_ATTR = "_kcl_real_terms"
     _KCL_REACTIVE_ATTR = "_kcl_reactive_terms"
 
@@ -136,6 +174,24 @@ class Flexibility_multi_period:
         # make a fresh device look already-registered.
         key = (self, kind)
         registered = getattr(model, attr)
+        if not self.supports_several_groups:
+            for other_device, other_kind in registered:
+                if other_kind != kind:
+                    continue
+                if other_device is self:
+                    continue
+                if type(other_device) is not type(self):
+                    continue
+                raise RuntimeError(
+                    f"A second {type(self).__name__} object cannot be "
+                    f"attached to a model that already carries one: both "
+                    f"would define "
+                    f"the same Pyomo components, the second replacing the "
+                    f"first, while the first one's {kind} power balance term "
+                    f"stays registered and would count the replaced "
+                    f"variables twice. Create a single "
+                    f"{type(self).__name__} with the combined placement."
+                )
         if key in registered:
             raise RuntimeError(
                 f"{type(self).__name__} is already coupled to this model's "
@@ -161,6 +217,7 @@ class Flexibility_multi_period:
         """
         self._claim_registration(model, "real")
         self.kcl_terms(model).append(term)
+        self._refresh_power_balance(model)
 
     def register_kcl_reactive(self, model, term):
         """Register a reactive-power contribution to the nodal balance.
@@ -174,6 +231,23 @@ class Flexibility_multi_period:
         """
         self._claim_registration(model, "reactive")
         self.kcl_terms(model, reactive=True).append(term)
+        self._refresh_power_balance(model)
+
+    @staticmethod
+    def _refresh_power_balance(model):
+        """Rebuild the nodal balance when a device attaches after `add_OPF()`.
+
+        Before `add_OPF()` nothing is needed: `add_OPF()` rebuilds the balance
+        and picks up every registered term. Afterwards the balance would
+        silently miss the new device, so it is rebuilt right away through the
+        model wrapper that `build_kcl` recorded on the Pyomo model.
+        """
+        if not getattr(model, "_opf_constraints_attached", False):
+            return
+        balance_owner = getattr(model, "_kcl_owner", None)
+        if balance_owner is None:
+            return
+        balance_owner.rebuild_kcl()
 
     def bus_term(self, model, buses, var, sign=1.0):
         """Build a coupling term summing *var* over the devices at each bus.

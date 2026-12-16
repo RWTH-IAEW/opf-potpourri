@@ -60,9 +60,11 @@ python scripts/minimal_ac_power_flow.py
 | Script | What it demonstrates |
 |--------|---------------------|
 | `validate_ac_model_against_pandapower.py` | Full AC model validation on 6 SimBench networks; reports MAE, RMSE, and max error for voltage magnitude, angle, and line losses |
+| `validate_solution_single_period.py` | `opf.validate_solution()` on a solved two-bus AC OPF with a hand-checkable answer, then a deliberately falsified `res_line` cell |
+| `validate_solution_multi_period.py` | `opf.validate_solution()` on an 8-step OPF with a battery, reference on a sample of steps, then a falsified export cell |
 | `compare_solvers.py` | Compares NEOS NLP solver backends (IPOPT, KNITRO, BONMIN, …) across 6 SimBench networks; records solve time and accuracy; saves CSV (requires NEOS email) |
 | `performance_test_solver.py` | Perfplot-based scaling benchmark: solve time vs. network size across NEOS solvers; saves a PNG chart (requires `pip install potpourri[performance-test]` and NEOS email) |
-| `pglib_benchmark.py` | Validates the AC- and DC-OPF formulations against the IEEE PES PGLib-OPF reference values. Loads MATPOWER `.m` cases via `potpourri.benchmarks.load_pglib_case`, applies the PGLib-compatible OPF flags (`thermal_limit='mva'`, `free_slack_vm=True`, `angle_limits=True`), and reports objective gaps. Writes `results/pglib_benchmark.{csv,md}`. |
+| `pglib_benchmark.py` | Validates the AC- and DC-OPF formulations against the IEEE PES PGLib-OPF reference values. Loads MATPOWER `.m` cases via `potpourri.benchmarks.load_pglib_case`, applies the PGLib-compatible OPF flags (`potpourri.benchmarks.PGLIB_OPF_OPTIONS`: `thermal_limit='mva'`, `free_slack_vm=True`, `angle_limits=True`; the `add_OPF` defaults do not enforce rateA as a constant MVA limit or the angle limits for PGLib networks, and `add_OPF` warns), and reports objective gaps. The "agree" mark only means the solve status matches the reference (solved, or infeasible where PowerModels is), not that the objective or the physics match. Writes `results/pglib_benchmark.{csv,md}`. |
 
 ---
 
@@ -90,6 +92,8 @@ python scripts/minimal_ac_power_flow.py
 | `custom_objective_weighted_voltage.py` | IPOPT |
 | `generate_qcontrol_figures.py` | none (figure generation) |
 | `validate_ac_model_against_pandapower.py` | IPOPT |
+| `validate_solution_single_period.py` | IPOPT |
+| `validate_solution_multi_period.py` | IPOPT |
 | `compare_solvers.py` | NEOS (requires `NEOS_EMAIL`) |
 | `performance_test_solver.py` | NEOS + `perfplot` (see `performance-test` optional dep) |
 | `pglib_benchmark.py` | IPOPT; needs the `pglib-opf` benchmark cases cloned to `benchmarks/pglib-opf/` and `pip install matpowercaseframes` for parsing `.m` files |

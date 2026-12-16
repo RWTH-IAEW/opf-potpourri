@@ -101,6 +101,8 @@ import pandas as pd
 import pyomo.environ as pyo
 from loguru import logger
 
+from potpourri.validation.evidence import mark_heuristic
+
 #: Accepted values of the `mode` argument of `enable_oltc`.
 OLTC_MODES = ("continuous", "discrete")
 
@@ -1467,6 +1469,11 @@ def solve_discrete_round_and_fix(model_obj, solver="ipopt", **solve_kwargs):
             defaults to `False` for the second so it starts from the
             relaxed solution).
 
+    If the re-solve with the rounded controls is not optimal, a
+    `UserWarning` is issued, `net.res_*` are set to NaN (see `solve()`) and
+    `model_obj.rounding_info["rounded_solve_optimal"]` is `False`; the
+    returned results carry the non-optimal status, nothing is raised.
+
     Returns:
         The solver results of the final, fixed-control solve.
 
@@ -1533,7 +1540,22 @@ def solve_discrete_round_and_fix(model_obj, solver="ipopt", **solve_kwargs):
     if "warm_start" in parameters and "warm_start" not in stage2:
         stage2["warm_start"] = False
     results = model_obj.solve(solver=solver, **stage2)
+    mark_heuristic(model_obj, "round_and_fix")
     info["relaxed_results"] = relaxed_results
+    info["rounded_solve_optimal"] = bool(
+        pyo.check_optimal_termination(results)
+    )
+    if not info["rounded_solve_optimal"]:
+        warnings.warn(
+            "round-and-fix: the problem with the rounded controls did not "
+            "solve to optimality "
+            f"({results.solver.termination_condition}); the rounded schedule "
+            "violates a limit of the model and is not a usable dispatch "
+            "(the relaxed solution was feasible). Loosen the voltage band, "
+            "allow more tap operations or use a MINLP solver.",
+            UserWarning,
+            stacklevel=2,
+        )
     model_obj.rounding_info = info
     logger.info(
         "round-and-fix: relaxed objective {}, rounded controls {}",

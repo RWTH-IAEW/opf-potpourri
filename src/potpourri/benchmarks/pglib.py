@@ -27,15 +27,40 @@ coefficients in ``net.poly_cost`` so a cost objective can be wired up.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pandapower as pp
+from matpowercaseframes import CaseFrames
 from pandapower.converter.matpower import from_mpc
 
-# Repository root -> benchmarks/pglib-opf/
+# Repository root -> benchmarks/pglib-opf/. The case files (about 350 MB) are a
+# git checkout next to the sources, deliberately *not* part of the wheel: from
+# a pip installation this directory does not exist and cases must be given as
+# the path of a ``.m`` file (see ``_resolve_case_path``).
 PGLIB_ROOT = Path(__file__).resolve().parents[3] / "benchmarks" / "pglib-opf"
+
+#: Keyword arguments of ``ACOPF.add_OPF`` that make a solve honour what a
+#: PGLib case specifies: ``thermal_limit="mva"`` is rateA as a constant
+#: apparent-power limit, ``angle_limits=True`` enforces ANGMIN/ANGMAX, and
+#: ``free_slack_vm=True`` lets the slack voltage float within its bounds
+#: (PGLib's voltage magnitude is a variable at every bus). Use as
+#: ``model.add_OPF(**PGLIB_OPF_OPTIONS)``.
+#:
+#: **The defaults of ``add_OPF`` do not do this.** With
+#: ``thermal_limit="current"`` the branch limit scales with the squared
+#: voltage and with ``angle_limits=False`` the angle limits are ignored, so
+#: the solver reports success for a *relaxed* problem whose solution can
+#: violate rateA (41 MVA on case39_epri__sad) and the angle limits (5.7
+#: degrees on case118_ieee__sad). ``add_OPF`` therefore emits a
+#: ``UserWarning`` for PGLib networks solved that way.
+PGLIB_OPF_OPTIONS = {
+    "thermal_limit": "mva",
+    "angle_limits": True,
+    "free_slack_vm": True,
+}
 
 
 def _resolve_case_path(case: str | Path) -> Path:
@@ -61,6 +86,15 @@ def _resolve_case_path(case: str | Path) -> Path:
     if sad_candidate.is_file():
         return sad_candidate
 
+    if not PGLIB_ROOT.is_dir():
+        raise FileNotFoundError(
+            f"PGLib case '{case}' cannot be looked up by name: the PGLib "
+            f"data directory {PGLIB_ROOT} does not exist. The benchmark "
+            "data are not shipped with the installed package; they live in "
+            "the repository checkout (benchmarks/pglib-opf). Clone "
+            "https://github.com/power-grid-lib/pglib-opf and pass the full "
+            "path of the .m file instead of the case name."
+        )
     raise FileNotFoundError(
         f"PGLib case '{case}' not found under {PGLIB_ROOT}. "
         "Check the case name or pass an absolute path."
@@ -80,6 +114,12 @@ def load_pglib_case(
     Args:
         case: Either a case name (``"case5_pjm"``, ``"pglib_opf_case5_pjm"``,
             with or without ``.m`` suffix) or a full path to the ``.m`` file.
+            Lookup **by name** only works in a source checkout that contains
+            ``benchmarks/pglib-opf``; the data are not part of the wheel or
+            sdist, so with a pip installation clone
+            https://github.com/power-grid-lib/pglib-opf and pass the path of
+            the ``.m`` file, e.g.
+            ``load_pglib_case("/data/pglib-opf/pglib_opf_case5_pjm.m")``.
         f_hz: System frequency (Hz). PGLib cases are MATPOWER cases without
             an explicit frequency; 60 Hz is the conventional default.
         make_controllable: Flag all generators and ext_grids as
@@ -102,6 +142,20 @@ def load_pglib_case(
             was infeasible within ``[Vmin, Vmax]`` before). Needs
             ``matpowercaseframes``.
 
+    Branch data that pandapower's ``from_mpc`` loses is restored: the status
+    of branches it stores as ``net.impedance``, the capacitive charging of
+    transformers (flag column ``net.trafo["capacitive_magnetising"]``), the
+    tap side and phase-shift sign of transformers, and the angle limits of
+    every branch type.
+
+    **Solve with the limits switched on.** The network carries rateA
+    (``net.line.max_i_ka`` and the transformer rating) and the angle limits
+    (``angmin_degree`` / ``angmax_degree``), but ``ACOPF.add_OPF`` ignores the
+    angle limits by default and reads rateA as a current limit. Pass
+    `PGLIB_OPF_OPTIONS` (in `potpourri.benchmarks`) to
+    ``add_OPF`` to honour both; otherwise ``add_OPF`` warns that the result
+    may violate them.
+
     Returns:
         A pandapower network with ``net[TRAFO_MODEL_KEY] = "pi"`` set (the
         key is `potpourri.models.basemodel.TRAFO_MODEL_KEY`) and
@@ -115,6 +169,11 @@ def load_pglib_case(
     # Reference bus first: the units it re-creates take part in the
     # in-service filter below like every other generator.
     _normalise_reference_bus(net, path)
+
+    # Branch data that from_mpc drops (status of impedance branches,
+    # capacitive transformer charging); needs the raw branch rows, so it
+    # runs before anything reorders the element tables.
+    _restore_branch_status_and_charging(net, path)
 
     # potpourri's OPF._calc_opf_parameters() uses net._gen_order slices
     # (which only count in-service gens) against the full net.gen/sgen
@@ -168,9 +227,10 @@ def load_pglib_case(
     # MATPOWER's branch is the pi-equivalent; pandapower's default T model
     # gives transformers with a magnetising branch a slightly different
     # series impedance (0.1 % on case300_ieee, a 0.12 MW balance residual).
-    from potpourri.models.basemodel import TRAFO_MODEL_KEY
+    from potpourri.models.basemodel import PGLIB_CASE_KEY, TRAFO_MODEL_KEY
 
     net[TRAFO_MODEL_KEY] = "pi"
+    net[PGLIB_CASE_KEY] = path.stem
 
     return net
 
@@ -286,81 +346,191 @@ def _dispatchable_sgens(net: pp.pandapowerNet) -> np.ndarray:
     return costed | has_limits
 
 
+@dataclass
+class _BranchRowLocation:
+    """Where one MATPOWER branch row ended up in the pandapower network.
+
+    Attributes:
+        table_name: ``"line"``, ``"trafo"`` or ``"impedance"``.
+        element_index: Index label of the row in ``net[table_name]``.
+        raw_from_bus_is_first_bus: True when the MATPOWER from bus is the
+            first bus of the pandapower element (``from_bus`` of a line or
+            impedance, ``hv_bus`` of a transformer). False when pandapower
+            reversed the direction, which it does for transformers whose
+            from bus has the lower nominal voltage.
+    """
+
+    table_name: str
+    element_index: int
+    raw_from_bus_is_first_bus: bool
+
+
+_FIRST_BUS_COLUMN = {
+    "line": "from_bus",
+    "trafo": "hv_bus",
+    "impedance": "from_bus",
+}
+
+
+def _locate_branch_rows(
+    net: pp.pandapowerNet, raw_branch: pd.DataFrame, raw_bus: pd.DataFrame
+) -> list[_BranchRowLocation]:
+    """Map every MATPOWER branch row to the pandapower element built from it.
+
+    ``from_mpc`` records which element each branch row became in
+    ``net._from_ppc_lookups["branch"]``. Using that record is exact, also for
+    parallel branches between the same two buses where one is a line, an
+    impedance or a transformer and the others are not. Matching by bus pair
+    (as this module did before) cannot tell such branches apart.
+
+    Args:
+        net: Network straight from ``from_mpc`` (element tables not yet
+            reordered or renumbered).
+        raw_branch: ``CaseFrames(...).branch`` of the source file.
+        raw_bus: ``CaseFrames(...).bus`` of the source file.
+
+    Returns:
+        One location per raw branch row, in file order.
+
+    Raises:
+        RuntimeError: If pandapower did not store the lookup or its length
+            does not match the number of branch rows.
+    """
+    lookups = net.get("_from_ppc_lookups")
+    if lookups is None or "branch" not in lookups:
+        raise RuntimeError(
+            "pandapower's from_mpc did not record which element each "
+            "MATPOWER branch became (net._from_ppc_lookups['branch'])."
+        )
+    branch_lookup = lookups["branch"]
+    if len(branch_lookup) != len(raw_branch):
+        raise RuntimeError(
+            "from_mpc built %d branch elements for %d MATPOWER branch rows."
+            % (len(branch_lookup), len(raw_branch))
+        )
+
+    bus_position_of_id = {}
+    bus_ids = raw_bus["BUS_I"].astype(int).values
+    for position in range(len(bus_ids)):
+        bus_position_of_id[int(bus_ids[position])] = position
+
+    raw_from_ids = raw_branch["F_BUS"].astype(int).values
+    locations = []
+    for row in range(len(raw_branch)):
+        table_name = str(branch_lookup["element_type"].iloc[row])
+        element_index = int(branch_lookup["element"].iloc[row])
+        table = net[table_name]
+        first_bus_label = int(
+            table.at[element_index, _FIRST_BUS_COLUMN[table_name]]
+        )
+        raw_from_position = bus_position_of_id[int(raw_from_ids[row])]
+        raw_from_bus_label = int(net.bus.index[raw_from_position])
+        locations.append(
+            _BranchRowLocation(
+                table_name=table_name,
+                element_index=element_index,
+                raw_from_bus_is_first_bus=(
+                    first_bus_label == raw_from_bus_label
+                ),
+            )
+        )
+    return locations
+
+
+def _restore_branch_status_and_charging(
+    net: pp.pandapowerNet, mpc_path: Path
+) -> None:
+    """Restore branch data that ``from_mpc`` drops for impedance and trafos.
+
+    Two things are lost in the conversion:
+
+    * ``BR_STATUS = 0`` on a branch that pandapower stores as
+      ``net.impedance`` (different nominal voltages, no tap): the impedance
+      is created ``in_service=True``, a phantom branch that carries power
+      although the file switches it off (case500_goc: 104.6 MW of power
+      balance residual against the raw data). Lines and transformers keep
+      their status, they are created from it.
+    * A positive ``BR_B`` (capacitive charging) on a branch that pandapower
+      stores as ``net.trafo``: pandapower turns it into an *inductive*
+      magnetising branch. The transformer is flagged in the boolean column
+      ``net.trafo["capacitive_magnetising"]``, which the AC models read when
+      they build the branch admittance (reactive-power balance residuals of
+      10-16 MVAr on case197_snem and case1803_snem).
+
+    Args:
+        net: Network straight from ``from_mpc``.
+        mpc_path: The MATPOWER source file.
+    """
+    from potpourri.models.basemodel import CAPACITIVE_MAGNETISING_COLUMN
+
+    case_frames = CaseFrames(str(mpc_path))
+    raw_branch = case_frames.branch
+    locations = _locate_branch_rows(net, raw_branch, case_frames.bus)
+
+    status = raw_branch["BR_STATUS"].astype(float).values
+    charging_pu = raw_branch["BR_B"].astype(float).values
+
+    if not net.trafo.empty:
+        net.trafo[CAPACITIVE_MAGNETISING_COLUMN] = False
+
+    for row in range(len(raw_branch)):
+        location = locations[row]
+        if location.table_name == "impedance":
+            net.impedance.at[location.element_index, "in_service"] = bool(
+                status[row] > 0.0
+            )
+        if location.table_name == "trafo" and charging_pu[row] > 0.0:
+            net.trafo.at[
+                location.element_index, CAPACITIVE_MAGNETISING_COLUMN
+            ] = True
+
+
 def _attach_branch_angle_limits(net: pp.pandapowerNet, mpc_path: Path) -> None:
     """Copy MATPOWER angle limits onto the pandapower branch tables.
 
     Read MATPOWER ``ANGMIN``/``ANGMAX`` from the source ``.m`` file and
-    write them to ``angmin_degree`` / ``angmax_degree`` on ``net.line``,
-    ``net.trafo`` and ``net.impedance``.
+    write them, in degrees, to ``angmin_degree`` / ``angmax_degree`` on
+    ``net.line``, ``net.trafo`` and ``net.impedance``. Rows that carry no
+    limit get the sentinel ``-360`` / ``+360``, which the OPF treats as
+    unlimited.
 
     pandapower's ``from_mpc`` doesn't preserve these, but they are needed
-    for PGLib-OPF benchmark fidelity. We match each MATPOWER branch to a
-    pandapower line or trafo by (from_bus, to_bus), since pandapower's
-    line/trafo split is not purely a function of the TAP column.
+    for PGLib-OPF benchmark fidelity. Each MATPOWER branch row is matched to
+    the element ``from_mpc`` built from it (see `_locate_branch_rows`).
+    MATPOWER's limit applies to ``angle(from) - angle(to)``; where pandapower
+    reversed the direction of a transformer the two limits are swapped and
+    negated so that the constraint on ``angle(hv) - angle(lv)`` is the same.
     """
-    try:
-        from matpowercaseframes import CaseFrames
-    except ImportError:
+    case_frames = CaseFrames(str(mpc_path))
+    raw_branch = case_frames.branch
+    if (
+        "ANGMIN" not in raw_branch.columns
+        or "ANGMAX" not in raw_branch.columns
+    ):
         return
+    locations = _locate_branch_rows(net, raw_branch, case_frames.bus)
+    raw_angmin_degree = raw_branch["ANGMIN"].astype(float).values
+    raw_angmax_degree = raw_branch["ANGMAX"].astype(float).values
 
-    cf = CaseFrames(str(mpc_path))
-    branch = cf.branch
-    if "ANGMIN" not in branch.columns or "ANGMAX" not in branch.columns:
-        return
+    for table_name in ("line", "trafo", "impedance"):
+        table = net.get(table_name)
+        if table is None:
+            continue
+        table["angmin_degree"] = pd.Series(-360.0, index=table.index)
+        table["angmax_degree"] = pd.Series(360.0, index=table.index)
 
-    # MATPOWER bus ids are 1-based; pandapower's from_mpc made them 0-based.
-    fr = branch["F_BUS"].astype(int).values - 1
-    to = branch["T_BUS"].astype(int).values - 1
-    amin = branch["ANGMIN"].astype(float).values
-    amax = branch["ANGMAX"].astype(float).values
-
-    # Every MATPOWER branch ends up in one of three pandapower tables: lines
-    # (same voltage level, nominal ratio), transformers (off-nominal ratio or
-    # phase shift) or impedance elements (different voltage levels without a
-    # tap). All three carry the angle limit; leaving the impedance rows out
-    # let case60_c__sad settle 3.7 % below the PGLib reference with six
-    # angle limits violated.
-    tables = [
-        ("line", net.line, "from_bus", "to_bus"),
-        ("trafo", net.trafo, "hv_bus", "lv_bus"),
-        ("impedance", net.get("impedance"), "from_bus", "to_bus"),
-    ]
-    tables = [
-        (n, t, a, b) for n, t, a, b in tables if t is not None and not t.empty
-    ]
-    ends = {
-        n: (t[a].astype(int).values, t[b].astype(int).values)
-        for n, t, a, b in tables
-    }
-    used = {n: np.zeros(len(t), dtype=bool) for n, t, _, _ in tables}
-    lim = {
-        n: (
-            np.full(len(t), -360.0, dtype=float),
-            np.full(len(t), 360.0, dtype=float),
-        )
-        for n, t, _, _ in tables
-    }
-
-    for i in range(len(branch)):
-        for name, _, _, _ in tables:
-            a, b = ends[name]
-            hit = np.where(
-                ~used[name]
-                & (
-                    ((a == fr[i]) & (b == to[i]))
-                    | ((a == to[i]) & (b == fr[i]))
-                )
-            )[0]
-            if len(hit):
-                j = hit[0]
-                lim[name][0][j] = amin[i]
-                lim[name][1][j] = amax[i]
-                used[name][j] = True
-                break
-
-    for name, table, _, _ in tables:
-        table["angmin_degree"] = lim[name][0]
-        table["angmax_degree"] = lim[name][1]
+    for row in range(len(raw_branch)):
+        location = locations[row]
+        table = net[location.table_name]
+        angmin_degree = raw_angmin_degree[row]
+        angmax_degree = raw_angmax_degree[row]
+        if not location.raw_from_bus_is_first_bus:
+            reversed_angmin_degree = -angmax_degree
+            reversed_angmax_degree = -angmin_degree
+            angmin_degree = reversed_angmin_degree
+            angmax_degree = reversed_angmax_degree
+        table.at[location.element_index, "angmin_degree"] = angmin_degree
+        table.at[location.element_index, "angmax_degree"] = angmax_degree
 
 
 def _align_transformer_tap_sides(net: pp.pandapowerNet, mpc_path: Path) -> int:
@@ -388,55 +558,44 @@ def _align_transformer_tap_sides(net: pp.pandapowerNet, mpc_path: Path) -> int:
     case10480_goc left 700 MW of power-balance residual at six buses). This
     applies at nominal ratio too, which the tap logic skips.
 
-    Returns the number of transformers re-encoded. Transformers are matched
-    to MATPOWER branches by their bus pair, like the angle limits.
+    Returns the number of transformers re-encoded. Each transformer is
+    matched to its MATPOWER branch row through ``from_mpc``'s own record
+    (`_locate_branch_rows`), so an untapped branch in parallel with a
+    transformer cannot use up the transformer's match (case793_goc: 59 MVAr
+    of reactive-power balance residual before).
     """
     if net.trafo.empty:
         return 0
-    try:
-        from matpowercaseframes import CaseFrames
-    except ImportError:
-        return 0
 
-    branch = CaseFrames(str(mpc_path)).branch
-    if "TAP" not in branch.columns:
+    case_frames = CaseFrames(str(mpc_path))
+    raw_branch = case_frames.branch
+    if "TAP" not in raw_branch.columns:
         return 0
-    # MATPOWER bus ids are 1-based; pandapower's from_mpc made them 0-based.
-    fr = branch["F_BUS"].astype(int).values - 1
-    to = branch["T_BUS"].astype(int).values - 1
-    tap = branch["TAP"].astype(float).fillna(0.0).values
-    shift = (
-        branch["SHIFT"].astype(float).fillna(0.0).values
-        if "SHIFT" in branch.columns
-        else np.zeros(len(branch))
-    )
+    locations = _locate_branch_rows(net, raw_branch, case_frames.bus)
+    tap = raw_branch["TAP"].astype(float).fillna(0.0).values
+    if "SHIFT" in raw_branch.columns:
+        shift = raw_branch["SHIFT"].astype(float).fillna(0.0).values
+    else:
+        shift = np.zeros(len(raw_branch))
 
-    hv = net.trafo["hv_bus"].astype(int).values
-    lv = net.trafo["lv_bus"].astype(int).values
-    used = np.zeros(len(net.trafo), dtype=bool)
     moved = 0
-    for i in range(len(branch)):
-        hit = np.where(
-            ~used
-            & (
-                ((hv == fr[i]) & (lv == to[i]))
-                | ((hv == to[i]) & (lv == fr[i]))
-            )
-        )[0]
-        if not len(hit):
+    for row in range(len(raw_branch)):
+        location = locations[row]
+        if location.table_name != "trafo":
             continue
-        k = hit[0]
-        used[k] = True
-        if hv[k] == fr[i]:
+        if location.raw_from_bus_is_first_bus:
             continue  # the from bus is the hv bus: tap and shift already fit
-        if shift[i] != 0.0:
-            col = net.trafo.columns.get_loc("shift_degree")
-            net.trafo.iat[k, col] = -float(net.trafo.iat[k, col])
+        element_index = location.element_index
+        if shift[row] != 0.0:
+            old_shift_degree = float(
+                net.trafo.at[element_index, "shift_degree"]
+            )
+            net.trafo.at[element_index, "shift_degree"] = -old_shift_degree
             moved += 1
-        if tap[i] in (0.0, 1.0):
+        if tap[row] in (0.0, 1.0):
             continue  # nominal ratio: no tap to move
-        net.trafo.iat[k, net.trafo.columns.get_loc("tap_side")] = "lv"
-        if shift[i] == 0.0:
+        net.trafo.at[element_index, "tap_side"] = "lv"
+        if shift[row] == 0.0:
             moved += 1
     return moved
 

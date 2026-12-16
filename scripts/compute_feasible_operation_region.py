@@ -179,7 +179,7 @@ def for_angle_based_sampling(opf, n=36):
             for b0 in opf.model.eG:
                 boundary_P_values[b0].append(pyo.value(opf.model.pG[b0]))
                 boundary_Q_values[b0].append(pyo.value(opf.model.qG[b0]))
-                boundary_U_values[b0].append(pyo.value(opf.model.v[b0]))
+                boundary_U_values[b0].append(ext_grid_bus_voltage_pu(opf, b0))
 
     return boundary_P_values, boundary_Q_values, boundary_U_values
 
@@ -238,6 +238,26 @@ def for_setpoint_based(opf, n=36):
             boundary_Q_values[b0].append(pyo.value(opf.model.qG[b0]))
 
     return boundary_P_values, boundary_Q_values
+
+
+def ext_grid_bus_voltage_pu(opf, ext_grid_label):
+    """Return the solved voltage magnitude at the bus of one slack generator.
+
+    The voltage variable `opf.model.v` is indexed by **ppc bus number**,
+    whereas `opf.model.eG` holds slack generator labels. The two numberings
+    only coincide by accident, so the bus is looked up in `opf.model.Gbs`.
+
+    Args:
+        opf: A solved `ACOPF` instance.
+        ext_grid_label: Label from `opf.model.eG`.
+
+    Returns:
+        Voltage magnitude in p.u. at the bus the generator is connected to.
+    """
+    for generator_label, bus_number in opf.model.Gbs:
+        if generator_label == ext_grid_label:
+            return pyo.value(opf.model.v[bus_number])
+    raise KeyError(f"slack generator {ext_grid_label} has no bus in Gbs")
 
 
 def for_setpoint_based_with_directions(opf, stepsize=100, solver="ipopt"):
@@ -311,7 +331,7 @@ def for_setpoint_based_with_directions(opf, stepsize=100, solver="ipopt"):
         for b0 in opf.model.eG:
             p[b0].append(pyo.value(opf.model.pG[b0]))
             q[b0].append(pyo.value(opf.model.qG[b0]))
-            v[b0].append(pyo.value(opf.model.v[b0]))
+            v[b0].append(ext_grid_bus_voltage_pu(opf, b0))
 
     for g in range_ext_grids:
         boundary_P_values[g].append(p[g])
@@ -346,7 +366,7 @@ def for_setpoint_based_with_directions(opf, stepsize=100, solver="ipopt"):
 
     def _add_setpoint_constraints(model):
         """Add mutable P and Q setpoint band constraints to the model."""
-        model.p_sp = pyo.Param(model.eG, mutable=True)
+        model.p_sp = pyo.Param(model.eG, initialize=0.0, mutable=True)
 
         @model.Constraint(model.eG)
         def p_eg_max(model, g):
@@ -356,7 +376,7 @@ def for_setpoint_based_with_directions(opf, stepsize=100, solver="ipopt"):
         def p_eg_min(model, g):
             return model.pG[g] >= model.p_sp[g] - tol
 
-        model.q_sp = pyo.Param(model.eG, mutable=True)
+        model.q_sp = pyo.Param(model.eG, initialize=0.0, mutable=True)
 
         @model.Constraint(model.eG)
         def q_eg_max(model, g):
@@ -422,8 +442,8 @@ def for_setpoint_based_with_directions(opf, stepsize=100, solver="ipopt"):
                 for g in opf.model.eG:
                     p[g].append(pyo.value(opf.model.pG[g]))
                     q[g].append(pyo.value(opf.model.qG[g]))
-                for b in opf.model.b0:
-                    v[b].append(pyo.value(opf.model.v[b]))
+                for g in opf.model.eG:
+                    v[g].append(ext_grid_bus_voltage_pu(opf, g))
 
     for i in range_ext_grids:
         boundary_P_values[i].append(p[i])
@@ -485,8 +505,8 @@ def for_setpoint_based_with_directions(opf, stepsize=100, solver="ipopt"):
                 for g in opf.model.eG:
                     p[g].append(pyo.value(opf.model.pG[g]))
                     q[g].append(pyo.value(opf.model.qG[g]))
-                for b in opf.model.b0:
-                    v[b].append(pyo.value(opf.model.v[b]))
+                for g in opf.model.eG:
+                    v[g].append(ext_grid_bus_voltage_pu(opf, g))
 
     for i in range_ext_grids:
         boundary_P_values[i].append(p[i])

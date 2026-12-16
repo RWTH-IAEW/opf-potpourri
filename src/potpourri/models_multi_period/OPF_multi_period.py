@@ -173,6 +173,9 @@ class OPF_multi_period(
         # built, so the balance is rebuilt here to pick up their injections.
         # A no-op when nothing registered a coupling term.
         self.rebuild_kcl()
+        # From now on a device attached to the model rebuilds the balance
+        # itself (see Flexibility_multi_period._refresh_power_balance).
+        self.model._opf_constraints_attached = True
 
         # lines and transformer chracteristics and ratings
         self.model.SLmax = pyo.Param(

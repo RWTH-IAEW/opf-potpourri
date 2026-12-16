@@ -59,7 +59,16 @@ builds a term from a device's `*_bus` set and maps the placement buses into ppc
 numbering, which is what the balance is indexed over.
 
 `rebuild_kcl()` is idempotent — with no device registered it reproduces the
-same constraints — so `add_OPF()` calls it unconditionally.
+same constraints — so `add_OPF()` calls it unconditionally. A device attached
+*after* `add_OPF()` rebuilds the balance itself, so the order of the two calls
+does not matter.
+
+One object per device kind and model, with one exception: a second `PV`,
+`Heatpump` or other device object on the same model is refused with a
+`RuntimeError`, because both objects would define the same Pyomo components and
+the first object's balance term would count the replaced variables twice. Create
+one object with the combined placement instead. Batteries are the exception, see
+[Several battery groups](#several-battery-groups).
 
 To couple a custom device, register a term in its `get_all`:
 
@@ -176,8 +185,8 @@ injection (charging positive, i.e. a load on the grid)
 
 - `bat_chg_limit_con` / `bat_dis_limit_con` — per-leg bounds: `BAT_Pchg ≤ BAT_Pmax`, `BAT_Pdis ≤ −BAT_Pmin`
 - `bat_power_con` — converter throughput: `BAT_Pchg[b,t] + BAT_Pdis[b,t] ≤ BAT_Pmax`, which also keeps the two legs from running at once
-- `bat_soc_con` — SOC bounds: `BAT_SOCmin ≤ BAT_SOC[b,t] ≤ BAT_SOCmax`; initial condition `BAT_SOC[b,t₀] = BAT_SOC_init[b]`
-- `bat_soc_update_con` — energy balance:
+- `bat_soc_con` — SOC bounds: `BAT_SOCmin ≤ BAT_SOC[b,t] ≤ BAT_SOCmax`. `BAT_SOC[b,t]` is the state of charge at the **end** of step `t`
+- `bat_soc_update_con` — energy balance, with `BAT_SOC_init[b]` as the predecessor of the first step:
 
 $$
 e_{b,t} = e_{b,t-1} + \frac{\Delta t}{C_b}
@@ -224,6 +233,24 @@ opf.solve(solver="ipopt")
 !!! note "Per-unit values"
     All power and capacity parameters use the per-unit system on the network
     base `net.sn_mva` (MVA).  To convert: `power_pu = power_MW / net.sn_mva`.
+
+### Several battery groups
+
+Batteries with different ratings (for example small home batteries and a few
+large ones) are attached as several `Battery_multi_period` objects on the same
+model:
+
+```python
+small = Battery_multi_period(opf.net, T=96, scenario=1, power_pu=0.006)
+large = Battery_multi_period(opf.net, T=96, scenario=1, seed=7, power_pu=0.05)
+small.get_all(opf.model)
+large.get_all(opf.model)
+```
+
+The units of all groups share the components `BAT`, `BAT_bus`, `BAT_Pchg`, ...:
+the units of the later group continue the index of the earlier one, each unit
+keeps the parameters of its own group, and each unit enters the nodal balance
+exactly once. Attaching the *same* object twice raises a `RuntimeError`.
 
 ---
 

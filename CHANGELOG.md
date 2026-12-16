@@ -5,6 +5,270 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-16
+
+A validation release. `opf.validate_solution()` checks a solved model against
+an independent recomputation of the physics, and an audit of the whole package
+with it led to two wrong-answer fixes (static generators, battery energy) and
+a series of smaller corrections.
+
+**Behaviour changes to check before updating.** The following can change the
+numbers or the interface of code that worked before:
+
+* Static generators in a table that is not in label order are now matched
+  correctly (costs, limits, profiles); results of such networks change.
+* The first step of a battery now moves its state of charge
+  (`BAT_SOC[b, t0]` is no longer the start value).
+* `opf.net.res_bus` of a single-period model is indexed by your bus labels.
+* A non-optimal solve now sets `net.res_*` to NaN and warns.
+* Controllable loads are free in the single-period OPF; fixed shunts are scaled
+  by `(V_bus,n / vn_kv)^2`; `add_loss_obj` counts transformer losses; the
+  hosting-capacity Q(U) lines and `qp_max` / `qp_min` defaults changed.
+* `load_pglib_case` returns different data for transformers with positive
+  `BR_B`, parallel branches, `status=0` and angle limits; PGLib objective values
+  of affected cases change and the benchmark numbers were not re-measured.
+* New refusals (`ValueError`): `ward`, `xward`, `trafo3w`, `dcline`, closed
+  bus-bus switches with `z_ohm > 0`, a second PV or heat-pump object on one
+  model, an energised island without a reference bus (single-period).
+* A second `add_*_objective` replaces the first and warns;
+  `add_poly_cost_objective` refuses unknown sgen labels.
+
+**Remaining limits.** The PGLib benchmark values were not re-measured, heat pump
+and PV do not appear in `res_*`, and `validate_solution()` reports `impedance`, and other tap changers than
+`Ratio` as `INCOMPLETE`.
+
+### Added
+
+- **`opf.validate_solution()`** on every single- and multi-period model.
+  After a solve it answers whether the dispatch may be trusted:
+  `level="model"` (the loaded values satisfy the generated Pyomo model),
+  `"physical"` (default; plus an independent recomputation of branch flows,
+  nodal balances, operating limits, battery and heat-pump dynamics, the
+  supported objectives and the export to `net.res_*`, always over the whole
+  horizon) and `"reference"` (plus a local `pandapower.runpp` per AC step, a
+  reduced linear solve per DC island; `reference_steps` restricts only this
+  part). It returns a `ValidationReport` (`status` PASS / FAIL / INCOMPLETE,
+  `summary()`, `to_dataframe()`, `to_dict()`, `raise_for_status()`) whose
+  findings name the original element id, side, time step, actual, limit,
+  violation, tolerance and unit. It is explicit: no extra solve, no
+  `runpp` unless the reference level is asked for, no change to the model,
+  the network or `net.res_*`. A PASS is not an optimality certificate. The
+  solve methods record a small amount of evidence per attempt (a few
+  fingerprints, about 20 ms on a two-bus case and 0.2 s on a 96-step feeder
+  with a battery). New module `potpourri.validation`; see
+  `docs/user-guide/validation.md` and `scripts/validate_solution_*.py`.
+
+- **The first IPOPT `solve()` of a process reports which IPOPT Pyomo will
+  start** and warns (`UserWarning`) if it is older than the documented
+  3.14.20. Pyomo looks in `$PYOMO_CONFIG_DIR/bin` (default `~/.pyomo/bin`)
+  before `PATH`, so a stale `ipopt` there silently shadowed the environment's.
+  `import potpourri` itself starts nothing. Nothing about the chosen
+  executable or the solver options changes. Opt out with
+  `POTPOURRI_SKIP_SOLVER_CHECK=1`. New module `potpourri.solver_environment`.
+
+### Changed
+
+- **Tests that need a solver executable that is not installed are skipped with
+  a reason** instead of failing, so `pytest -m "not integration"` behaves as
+  documented on a machine without IPOPT/GLPK. Any other failure, including a
+  solver that is installed but crashes, still fails.
+
+- **`opf.net.res_bus` of a single-period model carries the caller's bus
+  labels.** The model renumbers buses to `0..n-1` internally and used to write
+  `res_bus` in that numbering, which was undocumented. `res_bus` is now indexed
+  by the labels of the network you passed in (merged buses appear once, under
+  the lowest label); the result writer restores them the way it already does
+  for sgens (new module `potpourri.models.bus_labels`). Networks whose buses
+  are already `0..n-1` without merging are unchanged. The element tables of
+  `opf.net` (`net.bus`, `net.load.bus`, ...) keep the internal numbers, so
+  `res_bus` and `net.bus` are no longer row-aligned in `opf.net`; join through
+  the labels of your original network. Scripts that use `res_bus.iloc[...]`
+  should be checked.
+- **`ward`, `xward`, `trafo3w`, `dcline` and closed bus-bus switches with
+  `z_ohm > 0` are rejected with a `ValueError` when the model is built.**
+  They were silently ignored or dropped (a 0.31 MW `ext_grid` deviation in the
+  audit case). Elements that are out of service and switches with `z_ohm` 0 or
+  NaN are still accepted.
+- **`apply_loadcase_to_sb_net` and `add_regulatory_q_control_to_wind` match
+  SimBench types by prefix** (`PV_MV`, `Wind_MV`, ...), so those plants are
+  scaled and regulated instead of being missed; the assignments no longer use
+  chained indexing.
+- **Controllable sgens without Q limits and with `q_mvar = 0` raise a
+  `UserWarning`:** the model gives them the range `[0, 0]` (the documented
+  fallback is `±|q_mvar|`).
+
+- **Controllable loads are free in the single-period OPF.** `PD_Constraint`
+  never released `pD`, so `controllable` loads stayed at their set point
+  although the docstring promised otherwise. They now range over
+  `min_p_mw .. max_p_mw` (load-positive, p.u. inside the model); loads that are
+  not controllable stay fixed. **Results change for networks with loads marked
+  `controllable`.**
+- **Several battery groups per model are supported** and each contributes
+  exactly once. A second `Battery_multi_period` on the same model used to
+  replace the `BAT_*` components by name while the first group's balance term
+  stayed registered, so one variable fed two buses (twice the injection
+  against the SOC energy). Units of a later group continue the index and keep
+  their group's parameters. A second PV or heat-pump object on one model is
+  refused with a `RuntimeError`. A device attached after `add_OPF()` now
+  enters the nodal balance (it was dropped before).
+- **`add_loss_obj` counts transformer losses** (`pThv`/`pTlv`) in the single-
+  and multi-period model, like the standard objective. The objective value
+  changes for networks with transformers.
+- **`res_storage` is filled** (`p_mw` charge minus discharge, load-positive,
+  and `q_mvar`; multi-period: one row per battery with an extra column `bus`),
+  and `res_bus.p_mw` / `q_mvar` include storage and batteries. Heat pumps and
+  PV still do not appear in `res_*`.
+- **New warnings for inputs the models ignore:** `net.sgen.var_q` in DCOPF,
+  and voltage-dependent load shares (`const_z_*`, `const_i_*`) in
+  both base models.
+- The single-period `OPF._calc_opf_parameters` raises `TypeError` for options
+  it does not know (it swallowed them before), like the multi-period model.
+
+- **Fixed shunts are scaled by their rated voltage**, as pandapower does: a
+  shunt with `vn_kv` different from the nominal voltage of its bus takes
+  `(V_bus,n / vn_kv)^2` times its rated power. The factor was only applied to
+  controllable shunts; fixed shunts ignored `vn_kv` (+0.99 / -1.33 MVAr slack Q
+  at 22 / 18 kV on a 20 kV bus in the audit case). Applies to the AC and DC
+  single- and multi-period models. **Results change for networks whose
+  shunts have a `vn_kv` that differs from the bus voltage.** A missing, NaN or
+  non-positive `vn_kv` still means "rated at the bus voltage".
+- **Hosting-capacity Q(U) lines were anchored at the wrong points and are
+  rebuilt from the documented 4120 ramps** (`hosting_capacity_qu_lines`,
+  `hosting_capacity_q_bounds` in `potpourri.technologies.q_control`). The
+  implementation, not the documentation, was wrong: above V3 up to
+  0.5 Q/Pn too much capacitive power was allowed and 0.31 Q/Pn of inductive
+  absorption was missing in the normal range. The single- and multi-period
+  defaults now agree (`qp_max` / `qp_min` = 0.484322 / -0.410775). **Hosting-
+  capacity results change** (stricter above V3, more inductive room below).
+  The test that pinned the old, wrongly derived slopes now pins the geometry
+  of the documented ramps.
+
+### Documentation
+
+- The `docs/index.md` example reads the results from `opf.net.res_bus` (the
+  model works on a deep copy); the unsupported "electric vehicles"
+  statement is removed from `CITATION.cff`; the Pyomo search order for `ipopt`
+  is documented.
+- The missing PGLib data directory now gives
+  an error message that says where to get it. The model limits (constant-power
+  loads, battery groups) are stated in the user guide.
+
+- The `solve()` defaults are documented per model class (single- and
+  multi-period differ in `print_solver_output`, `time_limit`, `neos_opt`); the
+  claim that IPOPT ignores `time_limit` was wrong for the single-period model
+  (it passes `max_wall_time`). `load_pglib_case` by name works from a source
+  checkout only; with a pip install pass the path of the `.m` file. The
+  docstring of `add_minimize_power_objective` states what it minimises (sum of
+  `pD`, load-positive; constant for fixed loads; rewards load shedding for
+  flexible loads). Dead references and undated measurements are corrected.
+  **Correction to earlier release notes:** the 0.10.x entry that speaks of
+  "making all 198 cases agree" compares the termination status, not the
+  physics, and the link to `docs/scripts/pglib-validation.md` there has no
+  target.
+- Packaging: the ineffective `[tool.setuptools.package-data]` section was
+  removed.
+
+### Fixed
+
+- **The power of a battery's first step now changes its state of charge.**
+  `Battery_multi_period` pinned `BAT_SOC[b, t0]` to `BAT_SOC_init` and started
+  the energy balance at the second step, so the first step's charge or
+  discharge moved no energy. With the default cyclic terminal condition the
+  battery could create or destroy up to one step's worth of energy per
+  horizon (about 10 % of the capacity in a 12 kW / 30 kWh test case).
+  `BAT_SOC[b, t]` is now the state of charge at the end of step `t`, the
+  first step included, with `BAT_SOC_init` as its predecessor, as in
+  `Heatpump_multi_period`. **Behaviour change:** `BAT_SOC[b, t0]` is no longer
+  equal to `BAT_SOC_init`; and the constraint `bat_soc_update_con[b, t0]` now
+  exists. Applies to the AC and DC multi-period models alike.
+
+- **Static generators are now addressed correctly when `net.sgen` is not in
+  label order or its labels are not `0..n-1`.** The models index sgens by
+  position (`model.sG`, `psG`, `PsG`); pandapower, `net.poly_cost` and the
+  profile columns use the label. The two were mixed up silently, so a solve
+  reported success with a wrong answer: for reversed rows the cost objective
+  charged each sgen's cost to the other one and `res_sgen` showed a plant above
+  its own limit; for labels such as `3, 9` the costs were dropped (objective
+  0.0) and writing the results raised a `KeyError`; in the multi-period model
+  a plant received another plant's profile (up to 0.037 MW on SimBench
+  `1-LV-rural1--0-sw` with reversed rows). Both base models now renumber the
+  sgen table of their own network copy to positions when they are built, and
+  the result writers restore the caller's labels on `net.sgen` and
+  `net.res_sgen` (new module `potpourri.models.sgen_labels`). The caller's
+  network is not modified, and nothing changes for tables that were already in
+  label order.
+- **`add_poly_cost_objective` refuses a `poly_cost` row for an sgen label that
+  is not in `net.sgen`** (`ValueError`) instead of silently dropping its
+  cost. Rows for sgens that are out of service are still skipped.
+
+- **A solve that ends non-optimal no longer leaves old results looking like a
+  new dispatch.** After `infeasible`, a limit or any other non-optimal
+  termination, `solve()` now emits a `UserWarning` naming the termination
+  condition and sets every numeric value of `net.res_*` to NaN (index and
+  columns stay, so `res_line.at[0, ...]` still works; with `to_net=False` the
+  tables are left untouched). Before, the logger message was switched off by
+  the library and `net.res_*` kept the base-case power flow or the dispatch of
+  an earlier solve, so a failed solve looked like a result. Return value and
+  exceptions are unchanged. The Pyomo variables keep the last solver iterate
+  (Pyomo loads it); `validate_solution()` reports such a state as FAIL or
+  INCOMPLETE.
+- **`solve()` on a single-period model with an energised island that has no
+  reference bus raises `ValueError`** instead of reporting "optimal" with
+  arbitrary voltages. Empty islands are not flagged.
+- **`solve_oltc_round_and_fix` warns when the rounded problem is infeasible**
+  and records `rounding_info["rounded_solve_optimal"]`.
+- **A second `add_*_objective` call replaces the first objective and emits a
+  `UserWarning` naming the replaced one.** Before, both stayed active and the
+  solver reported the status `other`.
+
+- **`load_pglib_case` no longer loses branch data.** The loader matched
+  MATPOWER branches to pandapower tables by bus pair and consumed elements
+  wrongly; it now uses the exact branch-row to element lookup of
+  `from_mpc`. Fixed: transformers with positive `BR_B` (pandapower makes the
+  magnetising branch always inductive; the sign is kept in the new column
+  `net.trafo["capacitive_magnetising"]` and honoured by the AC
+  model), tap sides next to a parallel untapped branch, `status=0` of
+  impedance branches, and angle limits of every branch type (also with an
+  empty `net.line`, and mirrored where pandapower flips a branch).
+  **Objective values and solutions of affected cases change** (for example
+  `case500_goc`, `case197_snem`, `case793_goc`, `case1803_snem`); earlier
+  benchmark numbers for those cases no longer hold and have not been
+  re-measured yet.
+- **`ACOPF.add_OPF` warns when a PGLib network is solved with options that do
+  not honour its limits** (`thermal_limit="current"` or `angle_limits=False`).
+  The new constant `potpourri.benchmarks.PGLIB_OPF_OPTIONS`
+  (`thermal_limit="mva"`, `angle_limits=True`, `free_slack_vm=True`) holds the
+  options the benchmark uses; the defaults of `add_OPF` are unchanged.
+  `scripts/pglib_benchmark.py` uses the constant, and its "agree" column is
+  now named "status-agree" because it compares the termination status only.
+
+- **The result export no longer breaks with a switched-off `ext_grid` or
+  `gen`** (the table had the in-service rows only while the index had all of
+  them); switched-off rows report 0 MW and 0 MVAr, single- and multi-period.
+- **The multi-period `solve()` no longer aborts with a `KeyError` when a line
+  or transformer is out of service.**
+- **The multi-period model applies `net.load.scaling`** to the absolute load
+  profiles, as the single-period model does.
+
+- **A deselected hosting-capacity candidate now carries exactly zero power.**
+  The quadratic limit `p^2 + q^2 <= S^2 y` is degenerate at `y = 0`, so a
+  deselected site could keep a phantom injection. New linear gates
+  `SW_p_gate_max/min` and `SW_q_gate_max/min` (single-period; multi-period with
+  the time index) force `|p|, |q| <= S_max * y`.
+- **`scripts/compute_feasible_operation_region.py` no longer aborts with an
+  `IndexError` on refinement** (it indexed the voltage list by a ppc bus
+  number and read the voltage at the wrong bus).
+
+- **The input/model fingerprint behind `validate_solution()` no longer aborts
+  on a mutable Pyomo `Param` without a value**; an unset value counts as a
+  defined marker and the fingerprint changes once a value is set.
+- **The wind hosting-capacity plots, `plot_qu_res` and `scripts/dc_opf.py`
+  read `res_bus` by the caller's bus labels** (after the
+  relabelling of `res_bus`). The plot functions no longer write a helper
+  column into the caller's `net.res_bus`, and `plot_qu_res` draws the lines of
+  the hosting-capacity model (lower shoulder at -0.411 instead of -0.23, upper
+  edge at 0.484 instead of 0.48).
+
 ## [0.10.3] — 2026-11-29
 
 Faster IPOPT solves, a transformer results fix, and re-measured numbers in the

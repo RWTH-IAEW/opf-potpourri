@@ -14,12 +14,28 @@ from math import pi
 import copy
 import numpy as np
 import pandapower as pp
+from potpourri.models.ignored_inputs import warn_if_loads_are_voltage_dependent
 import simbench as sb
 import time as ctime
 from loguru import logger
 from potpourri.models.bound_presolve import limits_as_bounds_for_solve
 from potpourri.models.incidence import incidence_scope
-from potpourri.models.solver_guard import check_integrality_support
+from potpourri.models.input_checks import check_network_is_supported
+from potpourri.models.sgen_labels import normalise_sgen_index
+from potpourri.models.solver_guard import (
+    check_integrality_support,
+    handle_non_optimal_termination,
+)
+from potpourri.solver_environment import (
+    check_ipopt_environment_before_first_solve,
+)
+from potpourri.validation.core import validate_solution
+from potpourri.validation.evidence import (
+    begin_solve_attempt,
+    capture_input_snapshot,
+    finish_solve_attempt,
+    record_export,
+)
 from potpourri.models_multi_period.init_pyo_from_pp_res_multi_period import (
     init_pyo_from_pp_res_multi_period,
 )
@@ -66,7 +82,11 @@ class Basemodel_multi_period:
             fromT: Model starts from this time-step index (default 0).
             pf: Power factor for reactive power calculation (default 1).
         """
+        check_network_is_supported(net)
         self.net = copy.deepcopy(net)
+        # Positions 0..n-1 inside the model; caller labels restored on output.
+        normalise_sgen_index(self.net)
+        warn_if_loads_are_voltage_dependent(self.net)
         pp.runpp(self.net, voltage_depend_loads=False, lightsim2grid="auto")
 
         # --- initialize flexibility list ---
@@ -232,6 +252,10 @@ class Basemodel_multi_period:
         # calculation of reactive power for static generators with power factor
         if ("sgen", "q_mvar") not in self.net.profiles.keys():
             self.calc_reactive_sgen_power(self.pf)
+
+        # Input data for validate_solution, copied before the devices can
+        # change a column.
+        capture_input_snapshot(self)
 
         # --- create flexibility object and append to list ---
 
@@ -482,7 +506,9 @@ class Basemodel_multi_period:
                 point on a model that is demonstrably feasible. Set ``False``
                 to keep whatever initial values the variables already carry,
                 e.g. to re-solve from a previous solution.
-            print_solver_output: Whether to stream solver output.
+            print_solver_output: Whether to stream solver output. Defaults
+                to `True` here (the single-period `solve()` defaults to
+                `False`); pass `False` to silence the solver log.
             solver: Solver name ('ipopt', 'mindtpy', 'neos',
                 'gurobi_direct_minlp', etc.). 'gurobi_direct_minlp' sends the
                 model — including the polar-form sin/cos power flow and any
@@ -495,10 +521,30 @@ class Basemodel_multi_period:
                 'IterationLimit' for 'gurobi*' solvers.
             time_limit: Wall-clock time limit in seconds. Honoured by
                 'mindtpy' and by 'gurobi*' (as 'TimeLimit'); other solvers
-                ignore it.
+                ignore it. Unlike the single-period `solve()`, IPOPT does
+                not receive it as `max_wall_time`. The default is 600 s
+                (single-period: `None`).
             init_strategy: Initialization strategy for mindtpy.
-            neos_opt: Solver name to use with NEOS.
+            neos_opt: Solver name to use with NEOS. The default is
+                'bonmin' here ('ipopt' for the single-period `solve()`).
+
+        Note:
+            If the solver does not end with an optimal termination
+            (infeasible, iteration or time limit), `solve()` still returns
+            the solver results and raises nothing, but it emits a
+            `UserWarning` and, unless `to_net=False`, sets every numeric
+            value of `net.res_*` to NaN, so results of the base case or of
+            an earlier solve cannot be mistaken for the new dispatch. The
+            variable values on `self.model` are the solver's last iterate
+            and are **not** a valid dispatch. `validate_solution()` reports
+            the state as FAIL or INCOMPLETE.
         """
+        # Withdraw the evidence of the previous solve before anything can
+        # raise (the warm start included).
+        begin_solve_attempt(
+            self, solver, load_solutions, relax_integrality, to_net
+        )
+        check_ipopt_environment_before_first_solve(solver)
         if warm_start:
             self.warm_start_from_pf()
 
@@ -570,6 +616,8 @@ class Basemodel_multi_period:
                     tee=print_solver_output,
                 )
 
+        finish_solve_attempt(self, getattr(self, "results", None))
+
         # Only the termination check is guarded: a result object without a
         # solver status is a solver-interface problem, not a modelling one.
         # The mapping call below must NOT be inside the guard — an
@@ -587,9 +635,11 @@ class Basemodel_multi_period:
             if to_net is not False:
                 self.map_to_net(None if to_net is True else to_net)
         else:
-            logger.warning(
-                "Solver did not reach optimal termination (condition: {})",
-                self.results.solver.termination_condition,
+            handle_non_optimal_termination(
+                self.net,
+                self.results,
+                to_net is not False,
+                self.model.name,
             )
         return self.results
 
@@ -610,6 +660,9 @@ class Basemodel_multi_period:
         model *after* the power-flow equations are first built and their
         injections have to reach the balance.
         """
+        # Devices only hold the Pyomo model; this lets a device that attaches
+        # after add_OPF() ask for the balance to be rebuilt.
+        self.model._kcl_owner = self
         # The bus -> element lists are computed once for every balance and
         # time step (see `potpourri.models.incidence`), not per rule call.
         with incidence_scope(self, self.model):
@@ -727,8 +780,44 @@ class Basemodel_multi_period:
                     f"[{self.model.T.first()}, {last}]."
                 )
         pyo_sol_to_net_res(self.net, self.model, t)
+        record_export(self, t)
         logger.debug("Solution for time step {} mapped to net.res_*", t)
         return t
+
+    def validate_solution(
+        self,
+        *,
+        level="physical",
+        reference_steps=None,
+        tolerances=None,
+        max_issues=100,
+    ):
+        """Validate the current solution of this model object.
+
+        Explicit and free of side effects: no solve, no `map_to_net`, no
+        change of any value; a power flow runs only for
+        `level="reference"`. A PASS is not an optimality certificate. See
+        [`validate_solution`][potpourri.validation.core.validate_solution]
+        for the levels and the status rules.
+
+        Args:
+            level: `"model"`, `"physical"` (default) or `"reference"`.
+            reference_steps: Original time labels from `model.T` whose
+                reference computation to run (level `"reference"` only);
+                None for all.
+            tolerances: A `ValidationTolerances`; None for the defaults.
+            max_issues: Number of detailed findings to keep.
+
+        Returns:
+            A `ValidationReport`.
+        """
+        return validate_solution(
+            self,
+            level=level,
+            reference_steps=reference_steps,
+            tolerances=tolerances,
+            max_issues=max_issues,
+        )
 
     def change_vals(self, key, value):
         """Set all indices of a named Pyomo component to value."""
