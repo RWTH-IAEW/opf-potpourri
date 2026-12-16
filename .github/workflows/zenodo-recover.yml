@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: 2023-2026 Institute for High Voltage Equipment and Grids, Digitalization and Energy Economics (IAEW), RWTH Aachen University
+#
+# SPDX-License-Identifier: MIT
+
+name: Zenodo recover
+
+# Started by hand after the Zenodo job of "Publish release" failed half way,
+# for example with a gateway timeout during the upload. It runs the same
+# script, which resumes the unpublished draft left behind instead of asking
+# Zenodo for a second one. It never touches PyPI or the GitHub release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to archive on Zenodo, e.g. v0.11.0"
+        required: true
+
+jobs:
+  zenodo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install pyyaml
+
+      # The script takes its metadata from CITATION.cff of this checkout, so
+      # refuse to archive a tag that CITATION.cff does not describe.
+      - name: Check the tag agrees with CITATION.cff
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python - <<'PY'
+          import os
+          import yaml
+
+          tag = os.environ["RELEASE_TAG"]
+          with open("CITATION.cff") as citation_file:
+              citation_version = str(yaml.safe_load(citation_file)["version"])
+          if tag.lstrip("v") != citation_version.lstrip("v"):
+              raise SystemExit(
+                  f"tag {tag} does not match CITATION.cff {citation_version}"
+              )
+          PY
+
+      - name: Archive release on Zenodo
+        env:
+          ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: python .github/scripts/zenodo_release.py
