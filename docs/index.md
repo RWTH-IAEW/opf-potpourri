@@ -25,8 +25,9 @@ opf.add_OPF()
 opf.add_voltage_deviation_objective()
 opf.solve(solver="ipopt")
 
-# results written to net.res_bus, net.res_line, net.res_sgen, ...
-print(net.res_bus[["vm_pu", "va_degree"]])
+# The model works on a deep copy of the network: read the results from
+# opf.net.res_bus, opf.net.res_line, opf.net.res_sgen, ... (not from `net`).
+print(opf.net.res_bus[["vm_pu", "va_degree"]])
 ```
 
 ## Navigation

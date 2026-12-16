@@ -70,6 +70,10 @@ Alternative objectives:
 opf.add_reactive_power_flow_objective()    # minimise Σ qsG²
 ```
 
+A model has exactly one active objective: calling a second `add_*_objective`
+method **replaces** the first one (it used to leave both active, and the solver
+returned status `other` without a solution).
+
 ## Step 5 — Solve
 
 ```python
@@ -93,6 +97,33 @@ print(opf.net.res_bus[["vm_pu", "va_degree"]])
 print(opf.net.res_line[["p_from_mw", "loading_percent"]])
 print(opf.net.res_sgen[["p_mw", "q_mvar"]])
 ```
+
+Result tables use **your** labels. The model renumbers buses to `0..n-1`
+inside its own copy of the network (and merges buses joined by a closed
+zero-impedance bus-bus switch), but `opf.net.res_bus` is indexed by the bus
+labels of the network you passed in, exactly as `net.res_sgen` is indexed by
+your sgen labels. A group of fused buses is reported once, under its lowest
+label. The element tables of `opf.net` (`opf.net.bus`, `opf.net.load.bus`,
+...) keep the model's internal numbers; read bus results through the
+labels of your own network.
+
+## Network elements the models refuse
+
+The models raise a `ValueError` when they are built, instead of ignoring the
+element and returning a plausible but wrong result:
+
+| Element | Why | What to do |
+|---|---|---|
+| in-service `ward`, `xward` | an equivalent injection is not modelled | replace by an equivalent load, shunt and generator |
+| in-service `trafo3w`, `dcline` | not modelled | replace by two-winding transformers / a generator pair |
+| closed bus-bus `switch` with `z_ohm > 0` | a switch impedance is not modelled | set `z_ohm` to 0 (the buses are then fused) or use a line / impedance |
+
+Out-of-service elements of these types are ignored. A closed bus-bus switch
+with `z_ohm` 0 or NaN is modelled by fusing the two buses.
+
+A controllable sgen without `min_q_mvar` / `max_q_mvar` and with
+`q_mvar = 0` gets the reactive range `[0, 0]` (the missing limits default to
+$\pm |q_{mvar}|$); a `UserWarning` names such sgens.
 
 ## Tap changer optimisation
 

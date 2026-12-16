@@ -127,13 +127,19 @@ every package and is tested separately.
 `lightsim2grid` is installed by default. Initial power flows, multi-period
 warm starts and diagnostics request
 `lightsim2grid="auto"` with constant-power loads, matching the OPF model.
+Voltage-dependent (ZIP) load shares (`const_z_*_percent`, `const_i_*_percent`)
+are therefore ignored, with a `UserWarning` when one is set.
 Supported networks use its C++ Newton solver. For unsupported configurations
 (for example, multiple slack buses without distributed slack), pandapower
 automatically uses its own Newton solver. See the
 [pandapower backend documentation](https://pandapower.readthedocs.io/en/latest/powerflow/ac.html#lightsim2grid-compatibility).
 
-Activate the solver environment before running an OPF and check `ipopt -v`:
-the executable found on `PATH` determines the IPOPT version actually used.
+Activate the solver environment before running an OPF. Pyomo looks for
+`ipopt` in its own directory (`~/.pyomo/bin`, or `$PYOMO_CONFIG_DIR/bin`)
+*before* it looks on `PATH`, so a stale link there silently wins over the
+environment's IPOPT 3.14.20. The first IPOPT `solve()` therefore reports the
+executable Pyomo resolved and warns if it is older than 3.14.20; see
+[Which IPOPT is used?](user-guide/solvers.md#which-ipopt-is-used).
 
 ---
 
@@ -194,7 +200,7 @@ docker run -it --rm -v $(pwd):/app potpourri:latest bash
 
 ```bash
 docker run --rm -v $(pwd):/app potpourri:latest \
-    conda run -n potpourri_env python scripts/loadcases.py
+    conda run -n potpourri_env python scripts/acopf_loadcase_analysis.py
 ```
 
 **Solvers available inside the container**
@@ -316,7 +322,9 @@ Once you have a local development install (Option A or B above):
 ```bash
 ruff check .                        # lint
 ruff format .                       # format (auto-fix)
-pytest -m "not integration"         # unit tests — no solver required
+pytest -m "not integration"         # skips tests that need a remote solver (NEOS) or network access;
+                                    # local IPOPT/GLPK tests are skipped with a reason if the
+                                    # executable is missing, and run otherwise
 pytest                              # all tests — integration tests need IPOPT
 ```
 

@@ -1,6 +1,6 @@
 # Feasible Operation Region
 
-**Script:** `scripts/feasible_operation_region.py`
+**Script:** `scripts/compute_feasible_operation_region.py`
 
 Computes and plots the **Feasible Operation Region (FOR)** — the set of all
 active / reactive power (P, Q) combinations that the external grid connection
@@ -80,7 +80,7 @@ objectives per quadrant to avoid degenerate solutions near the axes.
 ```python
 import simbench as sb
 from potpourri.models.ACOPF_base import ACOPF
-from scripts.feasible_operation_region import for_setpoint_based, get_pq_to_plot
+from scripts.compute_feasible_operation_region import for_setpoint_based, get_pq_to_plot
 
 net = sb.get_simbench_net("1-LV-rural1--0-sw")
 factors = net.loadcases.loc["lW"]
@@ -100,7 +100,7 @@ print(f"Q range: {pq[0][:,1].min():.4f} … {pq[0][:,1].max():.4f} pu")
 ### Adaptive FOR with refinement
 
 ```python
-from scripts.feasible_operation_region import for_setpoint_based_with_directions
+from scripts.compute_feasible_operation_region import for_setpoint_based_with_directions
 
 p, q, v, nets = for_setpoint_based_with_directions(acopf, stepsize=0.5, solver="ipopt")
 pq, pq_tot = get_pq_to_plot(p, q)
@@ -111,7 +111,7 @@ print(f"Total boundary points: {pq_tot.shape[0]}")
 
 ```bash
 conda activate potpourri_env
-python scripts/feasible_operation_region.py
+python scripts/compute_feasible_operation_region.py
 ```
 
 The `__main__` block operates on the HV-mixed simbench network and requires
@@ -149,11 +149,11 @@ optional dependencies (uncomment the relevant imports at the top of the
 script):
 
 ```python
-# in feasible_operation_region.py — uncomment:
+# in compute_feasible_operation_region.py — uncomment:
 from shapely import concave_hull, MultiPoint, convex_hull
 import geopandas as gpd
 
-from scripts.feasible_operation_region import plot_hull
+from scripts.compute_feasible_operation_region import plot_hull
 figs, axs = plot_hull(p, q, ratio=0.1)
 figs[0].savefig("for_total.pdf", bbox_inches="tight")
 ```

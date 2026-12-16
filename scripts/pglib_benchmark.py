@@ -24,7 +24,15 @@ This script:
    * ``angle_limits=True`` — branch phase-angle-difference constraints.
 3. Wires the polynomial generator cost from ``net.poly_cost`` as the
    objective via :func:`add_poly_cost_objective`.
-4. Reports the objective vs. the PGLib reference, per group.
+4. Reports the objective vs. the PGLib reference, per group. The "agree"
+   mark and the "status-agree" count only say that potpourri solved (or was
+   infeasible) where PowerModels did; the objective gap is reported
+   separately and neither says anything about the physical feasibility of
+   the point.
+
+The flags above are ``potpourri.benchmarks.PGLIB_OPF_OPTIONS``. They are not
+the defaults of ``ACOPF.add_OPF`` (``thermal_limit='current'``,
+``angle_limits=False``), which solve a relaxed problem for PGLib networks.
 
 Cases run in parallel worker processes (one IPOPT each); the largest cases
 are dispatched first so they overlap with the many small ones. A full run
@@ -307,17 +315,13 @@ def run_dcopf(case_name: str) -> dict:
 
 def run_acopf(case_name: str) -> dict:
     """Solve AC-OPF for ``case_name`` with the PGLib-compatible flags."""
+    from potpourri.benchmarks import PGLIB_OPF_OPTIONS
     from potpourri.models.ACOPF_base import ACOPF
 
     return _solve(
         ACOPF,
         case_name,
-        dict(
-            thermal_limit="mva",
-            free_slack_vm=True,
-            fix_hv_buses=False,
-            angle_limits=True,
-        ),
+        dict(PGLIB_OPF_OPTIONS, fix_hv_buses=False),
         retries=RETRY_STARTS,
     )
 
@@ -363,7 +367,10 @@ def run_case(group: str, full_name: str, nodes: int) -> dict:
             row[f"{tag}_err"] = f"{type(e).__name__}: {str(e)[:120]}"
             traceback.print_exc()
         row[f"{tag}_gap_%"] = _gap(row[f"{tag}_obj"], row[f"ref_{tag}"])
-        # PowerModels infeasible and potpourri infeasible: agreement, not failure
+        # "agree" is a STATUS check only: potpourri solved where PowerModels
+        # found a solution, or is infeasible where PowerModels is. It says
+        # nothing about the objective (see the gap column) or about the
+        # physics of the solution (the branch and angle limits).
         row[f"{tag}_agree"] = bool(
             row[f"{tag}_ok"]
             if math.isfinite(row[f"ref_{tag}"])
@@ -451,7 +458,7 @@ def _print_summary(df: pd.DataFrame) -> None:
             solved = part[f"{tag}_ok"] & finite_ref
             gaps = part.loc[solved, f"{tag}_gap_%"].abs()
             line.append(
-                f"{tag.upper()}: agree {int(part[f'{tag}_agree'].sum())}, "
+                f"{tag.upper()}: status-agree {int(part[f'{tag}_agree'].sum())}, "
                 f"solved {int(solved.sum())}/{int(finite_ref.sum())}, "
                 f"|gap| median {gaps.median():.3f} % max {gaps.max():.2f} %"
             )

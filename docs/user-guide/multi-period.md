@@ -55,10 +55,20 @@ opf.add_voltage_deviation_objective()     # minimise Σ_t Σ_b (v[b,t] - 1)²
 Other available objectives:
 
 ```python
-opf.add_minimize_power_objective()        # minimise total load consumption
+opf.add_minimize_power_objective()        # minimise Σ load P (MW, load-positive), see note below
 opf.add_generation_objective()            # minimise Σ pG²
 opf.add_weighted_generation_objective()   # weighted: generators + sgens
 ```
+
+`add_minimize_power_objective()` minimises the **served** load
+$\sum_{d,t} pD_{d,t}$ (MW, load-positive, no time-step weight). With only fixed
+loads it is a constant and selects no dispatch; with flexible loads it
+**rewards load shedding** (it lowers `pD` to its lower bound wherever the
+network allows).
+
+A model has exactly one active objective: calling a second `add_*_objective`
+method **replaces** the first one and emits a `UserWarning` naming it (the
+last call wins).
 
 ## Step 6 — Solve
 
