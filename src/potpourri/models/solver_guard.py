@@ -13,10 +13,19 @@ and is reported as if it were a solution of the discrete model. Both
 raises a `ValueError` naming the offending variables unless the caller asks
 for the continuous relaxation explicitly (`relax_integrality=True`).
 
+Two further guards live here. `handle_non_optimal_termination` makes a
+solve that did not terminate optimally visible (a `UserWarning`, which the
+silenced library logger cannot hide) and wipes the `net.res_*` tables, so the
+power flow of the base case or of an earlier solve cannot be mistaken for the
+new dispatch. `check_energised_islands_have_reference` refuses to solve a
+network that contains an energised island without any reference bus.
+
 The module is deliberately separate from the model classes: it is about
 solver capability, not about reading a network, and it has no dependency on
 anything else in the package.
 """
+
+import warnings
 
 import pyomo.environ as pyo
 from loguru import logger
@@ -105,4 +114,130 @@ def check_integrality_support(
         "relax_integrality=True to solve the continuous relaxation "
         "knowingly, or, for tap changers, call "
         "solve_oltc_round_and_fix()."
+    )
+
+
+def invalidate_result_tables(net):
+    """Overwrite every numeric value in the `net.res_*` tables with NaN.
+
+    The tables keep their index and columns, so `net.res_line.at[0,
+    "p_from_mw"]` still works but answers NaN ("no result") instead of a
+    number that belongs to another problem. Integer and boolean columns
+    cannot hold NaN and are left alone.
+
+    Args:
+        net: A pandapower network. Modified in place.
+    """
+    for table_name in list(net.keys()):
+        if not str(table_name).startswith("res_"):
+            continue
+        table = net[table_name]
+        if not hasattr(table, "columns"):
+            continue
+        for column_name in table.columns:
+            if table[column_name].dtype.kind == "f":
+                table[column_name] = float("nan")
+
+
+def handle_non_optimal_termination(net, results, write_to_net, model_name):
+    """Report a solve that did not end optimally and drop stale results.
+
+    Called by `solve()` when the termination condition is not optimal
+    (infeasible, iteration or time limit, solver error). The model's
+    variables hold whatever iterate the solver left behind, and `net.res_*`
+    still hold the base-case power flow or the dispatch of an earlier solve;
+    neither may pass as the answer to the current problem. This function
+
+    1. emits a `UserWarning` naming the termination condition (the library
+       logger is disabled by default, so a log line alone is invisible),
+    2. sets all numeric `net.res_*` values to NaN when the caller asked for
+       the results to be written (`write_to_net`), and
+    3. leaves the returned solver results and the exception behaviour of
+       `solve()` unchanged: no exception is raised.
+
+    `validate_solution()` keeps reporting such a state as FAIL or INCOMPLETE.
+
+    Args:
+        net: The model's pandapower network. Modified in place when
+            `write_to_net` is true.
+        results: The Pyomo solver results.
+        write_to_net: The caller's `to_net` request (`False` means "do not
+            touch `net.res_*`").
+        model_name: Name of the Pyomo model, for the message.
+    """
+    condition = results.solver.termination_condition
+    message = (
+        f"Solver did not reach optimal termination for model "
+        f"'{model_name}' (condition: {condition}). "
+    )
+    if write_to_net:
+        invalidate_result_tables(net)
+        message += (
+            "net.res_* were set to NaN: the values on the model are not a "
+            "valid dispatch."
+        )
+    else:
+        message += (
+            "net.res_* were not touched (to_net=False); the values on the "
+            "model are not a valid dispatch."
+        )
+    logger.warning(message)
+    warnings.warn(message, UserWarning, stacklevel=3)
+
+
+def find_energised_islands_without_reference(opf):
+    """List in-service buses that pandapower leaves without any reference.
+
+    pandapower marks a connected group of buses without an external grid or
+    slack generator as isolated (ppc bus type 4). If such a group still
+    carries an in-service load, static generator, storage, generator or
+    shunt, an OPF over it has no angle reference and no balancing source:
+    IPOPT happily returns an "optimal" point with arbitrary angles.
+
+    Args:
+        opf: A single-period model object (`bus_data`, `bus_lookup`, `net`).
+
+    Returns:
+        A sorted list of pandapower bus labels of the affected buses with
+        in-service elements. Empty for a healthy network.
+    """
+    net = opf.net
+    affected_buses = set()
+    element_tables = ["load", "sgen", "storage", "gen", "shunt"]
+    for table_name in element_tables:
+        table = net[table_name]
+        for element_label in table.index:
+            if not bool(table.at[element_label, "in_service"]):
+                continue
+            bus_label = int(table.at[element_label, "bus"])
+            if not bool(net.bus.at[bus_label, "in_service"]):
+                continue
+            ppc_bus = int(opf.bus_lookup[bus_label])
+            bus_type = int(opf.bus_data.at[ppc_bus, "type"])
+            if bus_type == 4:
+                affected_buses.add(bus_label)
+    return sorted(affected_buses)
+
+
+def check_energised_islands_have_reference(opf):
+    """Refuse to solve a network with an energised island but no reference.
+
+    Args:
+        opf: A single-period model object.
+
+    Raises:
+        ValueError: If a bus with an in-service element is isolated from
+            every external grid and slack generator. The multi-period model
+            already rejects such a network as infeasible; the single-period
+            model used to report it as optimal.
+    """
+    buses = find_energised_islands_without_reference(opf)
+    if len(buses) == 0:
+        return
+    raise ValueError(
+        f"Bus(es) {buses[:10]} carry in-service elements but are isolated "
+        "from every reference bus (external grid or slack generator); an "
+        "OPF over them has no angle reference and would report arbitrary "
+        "voltages as optimal. Connect them to a source or take the elements "
+        "(or the buses) out of service."
     )

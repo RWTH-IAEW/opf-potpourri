@@ -15,6 +15,11 @@ import pandas as pd
 from pandapower.toolbox import clear_result_tables
 
 from potpourri.models.oltc import tap_result_columns
+from potpourri.models.pyo_to_net import write_in_service_generation_rows
+from potpourri.models.sgen_labels import (
+    restore_caller_sgen_labels,
+    use_model_sgen_positions,
+)
 from potpourri.models.shunt_control import shunt_result_columns
 
 
@@ -26,6 +31,10 @@ def pyo_sol_to_net_res(net, model, t):
         model: solved Pyomo ConcreteModel.
         t: time step index to extract from multi-period variables.
     """
+    # The writers address sgens by model position; the caller's labels are
+    # given back once everything is written.
+    use_model_sgen_positions(net)
+
     if "HC" in model.name:
         # Dispatch is per (candidate, step) and the selection is per
         # candidate, so this writes the requested step's dispatch of the
@@ -49,10 +58,14 @@ def pyo_sol_to_net_res(net, model, t):
     _load_results_to_net(net, model, t)
     _trafo_results_to_net(net, model, t)
     _shunt_results_to_net(net, model, t)
+    _battery_results_to_net(net, model, t)
     bus_pq = _get_bus_power_results(net)
+    bus_pq = bus_pq + _battery_bus_power(net, model, t)
     net.res_bus.p_mw = bus_pq[:, 0]
     if "AC" in model.name:
         net.res_bus.q_mvar = bus_pq[:, 1]
+
+    restore_caller_sgen_labels(net)
 
 
 def _bus_voltage_results_to_net(net, model, t):
@@ -94,6 +107,94 @@ def _bus_voltage_results_to_net(net, model, t):
     va_res = [va[b, t] for b in bus_idx]
     net.res_bus.va_degree = va_res
     net.res_bus.va_degree *= 180 / np.pi
+
+
+def _battery_power_rows(net, model, t):
+    """Collect charge/discharge power of every battery unit at step `t`.
+
+    Sign convention: load-positive. `p_mw` is charging minus discharging
+    power. `q_mvar` is positive when the unit consumes reactive power; the
+    model's `BAT_Q` is generator-positive, so it is negated here.
+
+    Args:
+        net: The network the units sit in (for the bus labels).
+        model: The solved multi-period Pyomo model.
+        t: Time step to read.
+
+    Returns:
+        list of tuples `(pandapower_bus, p_mw, q_mvar)`, one per unit.
+    """
+    rows = []
+    if not hasattr(model, "BAT"):
+        return rows
+    base_mva = model.baseMVA.value
+    for unit, pandapower_bus in model.BAT_bus:
+        charge_pu = model.BAT_Pchg[unit, t].value
+        discharge_pu = model.BAT_Pdis[unit, t].value
+        power_pu = (charge_pu or 0.0) - (discharge_pu or 0.0)
+        reactive_mvar = 0.0
+        if hasattr(model, "BAT_Q"):
+            reactive_pu = model.BAT_Q[unit, t].value
+            if reactive_pu is not None:
+                reactive_mvar = -reactive_pu * base_mva
+        rows.append((int(pandapower_bus), power_pu * base_mva, reactive_mvar))
+    return rows
+
+
+def _battery_results_to_net(net, model, t):
+    """Write the battery dispatch of step `t` into `net.res_storage`.
+
+    The multi-period batteries are not rows of `net.storage`, so the result
+    rows are labelled after the last `net.storage` label (0, 1, ... when the
+    network has no storage), in the order of the model's battery units. Each
+    row carries the unit's bus in the extra column `bus`.
+
+    Args:
+        net: The network to write results into.
+        model: The solved Pyomo model to read.
+        t: Time step to write.
+
+    Returns:
+        None. `net.res_storage` is filled in place.
+    """
+    rows = _battery_power_rows(net, model, t)
+    labels = []
+    first_label = 0
+    if len(net.storage.index) > 0:
+        first_label = int(max(net.storage.index)) + 1
+    for position in range(len(rows)):
+        labels.append(first_label + position)
+    buses = []
+    powers_mw = []
+    reactive_mvar = []
+    for pandapower_bus, power_mw, q_mvar in rows:
+        buses.append(pandapower_bus)
+        powers_mw.append(power_mw)
+        reactive_mvar.append(q_mvar)
+    net.res_storage = pd.DataFrame(
+        {"p_mw": powers_mw, "q_mvar": reactive_mvar, "bus": buses},
+        index=labels,
+    )
+
+
+def _battery_bus_power(net, model, t):
+    """Battery power per bus, in the layout of `_get_bus_power_results`.
+
+    Args:
+        net: The network whose bus order is used.
+        model: The solved multi-period Pyomo model.
+        t: Time step to read.
+
+    Returns:
+        ndarray of shape `(number of buses, 2)` with load-positive `p_mw` and
+        `q_mvar` of the batteries at each bus (zeros where there are none).
+    """
+    bus_pq = np.zeros(shape=(len(net["bus"].index), 2), dtype=np.float64)
+    for pandapower_bus, power_mw, q_mvar in _battery_power_rows(net, model, t):
+        position = net.bus.index.get_loc(pandapower_bus)
+        bus_pq[position, 0] += power_mw
+        bus_pq[position, 1] += q_mvar
+    return bus_pq
 
 
 def _get_bus_power_results(net):
@@ -148,6 +249,26 @@ def _get_bus_power_results(net):
     return bus_pq
 
 
+def _branch_value(variable, label, t):
+    """Read one branch variable at one time step, 0.0 if the branch is absent.
+
+    Out-of-service lines and transformers are not part of the model's branch
+    sets, so they have no variable; they carry no flow.
+
+    Args:
+        variable: Indexed Pyomo variable over (branch, time step).
+        label: Branch label (line label or transformer position).
+        t: Time step.
+
+    Returns:
+        The variable's value in per unit, or 0.0 for a branch the model does
+        not contain.
+    """
+    if (label, t) not in variable:
+        return 0.0
+    return variable[label, t].value
+
+
 def _line_results_to_net(net, model, t):
     """Write line flows and loading into `net.res_line`.
 
@@ -180,12 +301,13 @@ def _line_results_to_net(net, model, t):
 
     # real power on lines
     net.res_line.p_from_mw = pd.Series(
-        [model.pLfrom[l, t].value for l in net.line.index],
+        [_branch_value(model.pLfrom, l, t) for l in net.line.index],
         index=net.line.index,
     )
     net.res_line.p_from_mw *= model.baseMVA.value
     net.res_line.p_to_mw = pd.Series(
-        [model.pLto[l, t].value for l in net.line.index], index=net.line.index
+        [_branch_value(model.pLto, l, t) for l in net.line.index],
+        index=net.line.index,
     )
     net.res_line.p_to_mw *= model.baseMVA.value
     net.res_line.pl_mw = net.res_line.p_from_mw + net.res_line.p_to_mw
@@ -193,12 +315,12 @@ def _line_results_to_net(net, model, t):
     if "AC" in model.name:
         # reactive power on lines
         net.res_line.q_from_mvar = pd.Series(
-            [model.qLfrom[l, t].value for l in net.line.index],
+            [_branch_value(model.qLfrom, l, t) for l in net.line.index],
             index=net.line.index,
         )
         net.res_line.q_from_mvar *= model.baseMVA.value
         net.res_line.q_to_mvar = pd.Series(
-            [model.qLto[l, t].value for l in net.line.index],
+            [_branch_value(model.qLto, l, t) for l in net.line.index],
             index=net.line.index,
         )
         net.res_line.q_to_mvar *= model.baseMVA.value
@@ -275,18 +397,23 @@ def _generation_results_to_net(net, model, t):
         None. The result tables are filled in place.
     """
     pg = model.pG.get_values()
+    is_ac = "AC" in model.name
+    qg = None
+    if is_ac:
+        qg = model.qG.get_values()
+    base_mva = model.baseMVA.value
     for gen, ord in net._gen_order.items():
-        net["res_" + gen].p_mw = [pg[i, t] for i in range(ord[0], ord[1])]
-        net["res_" + gen].p_mw *= model.baseMVA.value
-
-        if "AC" in model.name:
-            qg = model.qG.get_values()
-            net["res_" + gen].q_mvar = [
-                qg[i, t] for i in range(ord[0], ord[1])
-            ]
-            net["res_" + gen].q_mvar *= model.baseMVA.value
-
-        net["res_" + gen].set_index(net[gen].index, inplace=True)
+        active_power_mw = []
+        reactive_power_mvar = None
+        if is_ac:
+            reactive_power_mvar = []
+        for i in range(ord[0], ord[1]):
+            active_power_mw.append(pg[i, t] * base_mva)
+            if is_ac:
+                reactive_power_mvar.append(qg[i, t] * base_mva)
+        write_in_service_generation_rows(
+            net, gen, active_power_mw, reactive_power_mvar
+        )
 
     net.res_gen.va_degree = net.res_bus.va_degree[net.gen.bus].values
     net.res_gen.vm_pu = net.res_bus.vm_pu[net.gen.bus].values
@@ -439,12 +566,12 @@ def _trafo_results_to_net(net, model, t):
         None. The result tables are filled in place.
     """
     net.res_trafo.p_hv_mw = pd.Series(
-        [model.pThv[i, t].value for i in range(len(net.trafo))],
+        [_branch_value(model.pThv, i, t) for i in range(len(net.trafo))],
         index=net.trafo.index,
     )
     net.res_trafo.p_hv_mw *= model.baseMVA.value
     net.res_trafo.p_lv_mw = pd.Series(
-        [model.pTlv[i, t].value for i in range(len(net.trafo))],
+        [_branch_value(model.pTlv, i, t) for i in range(len(net.trafo))],
         index=net.trafo.index,
     )
     net.res_trafo.p_lv_mw *= model.baseMVA.value
@@ -457,12 +584,12 @@ def _trafo_results_to_net(net, model, t):
     if "AC" in model.name:
         # transformer
         net.res_trafo.q_hv_mvar = pd.Series(
-            [model.qThv[i, t].value for i in range(len(net.trafo))],
+            [_branch_value(model.qThv, i, t) for i in range(len(net.trafo))],
             index=net.trafo.index,
         )
         net.res_trafo.q_hv_mvar *= model.baseMVA.value
         net.res_trafo.q_lv_mvar = pd.Series(
-            [model.qTlv[i, t].value for i in range(len(net.trafo))],
+            [_branch_value(model.qTlv, i, t) for i in range(len(net.trafo))],
             index=net.trafo.index,
         )
         net.res_trafo.q_lv_mvar *= model.baseMVA.value

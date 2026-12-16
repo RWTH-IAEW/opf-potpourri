@@ -5,6 +5,7 @@
 """Multi-period AC OPF: AC power flow plus operating limits."""
 
 import pyomo.environ as pyo
+from potpourri.models.objective_guard import replace_active_objectives
 from potpourri.models_multi_period.AC_multi_period import AC_multi_period
 from potpourri.models_multi_period.OPF_multi_period import OPF_multi_period
 from potpourri.technologies.generator import Generator_multi_period
@@ -499,11 +500,17 @@ class ACOPF_multi_period(AC_multi_period, OPF_multi_period):
         """Minimise the summed squared voltage deviation over time.
 
         Set objective to minimise sum of squared bus voltage deviations
-        from 1 p.u. over all time steps.
+        from 1 p.u. over all time steps. Replaces any objective already on
+        the model.
         """
+        replace_active_objectives(
+            self.model, "obj_v_deviation", helper_names=("vm",)
+        )
         self.model.vm = pyo.Param(
             self.model.B, initialize=self.bus_data["v_m"][self.model.B]
         )
+
+        replace_active_objectives(self.model, "obj_v_deviation")
 
         @self.model.Objective(sense=pyo.minimize)
         def obj_v_deviation(model, t):
@@ -527,15 +534,28 @@ class ACOPF_multi_period(AC_multi_period, OPF_multi_period):
             )
 
     def add_minimize_power_objective(self):
-        """Minimise the total demand served over all loads and steps.
+        """Minimise the sum of the load active power over all loads and steps.
 
-        Set objective to minimise total demand served over all loads and
-        time steps.
+        The objective is the sum of `pD[d, t]` in MW (load-positive: a
+        positive `pD` is consumption), summed over every load and time step
+        without a time-step weight. Replaces any objective already on the
+        model.
+
+        **This rewards load shedding, not saving energy for the customer.**
+        The `pD` variables are **fixed** at their profile values unless a
+        flexible (controllable) load frees them. With only fixed loads (the
+        default) the objective is a constant and does not select a dispatch.
+        With flexible loads the optimiser lowers `pD` down to its lower
+        bound wherever the network allows, so it sheds as much demand as it
+        may: it minimises the **served** demand. Use it only when that is
+        what you want (for example to find the least load a network can
+        carry); to penalise unserved energy use another objective.
         """
+        replace_active_objectives(self.model, "Objective")
 
         @self.model.Objective(sense=pyo.minimize)
         def Objective(model):
-            """Total demand served over all loads and time steps.
+            """Sum of the load active power (MW) over all loads and time steps.
 
             Args:
                 model: The Pyomo model being extended.
@@ -549,8 +569,9 @@ class ACOPF_multi_period(AC_multi_period, OPF_multi_period):
         """Minimise the summed squared generator active power.
 
         Set objective to minimise sum of squared generator real power
-        injections.
+        injections. Replaces any objective already on the model.
         """
+        replace_active_objectives(self.model, "obj")
 
         @self.model.Objective(sense=pyo.minimize)
         def obj(model):
@@ -565,7 +586,11 @@ class ACOPF_multi_period(AC_multi_period, OPF_multi_period):
             return sum(model.pG[(g, t)] ** 2 for g in model.G for t in model.T)
 
     def add_weighted_generation_objective(self):
-        """Minimise a weighted sum of external-grid and sgen power."""
+        """Minimise a weighted sum of external-grid and sgen power.
+
+        Replaces any objective already on the model.
+        """
+        replace_active_objectives(self.model, "obj")
 
         @self.model.Objective(sense=pyo.minimize)
         def obj(model):

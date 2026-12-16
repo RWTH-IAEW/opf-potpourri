@@ -80,6 +80,56 @@ def _neos_reachable() -> bool:
         socket.setdefaulttimeout(previous)
 
 
+#: Text Pyomo puts in the `ApplicationError` it raises when a solver
+#: executable is missing, e.g. "No executable found for solver 'ipopt'".
+MISSING_SOLVER_MESSAGE = "No executable found for solver"
+
+
+def pytest_report_header(config):
+    """Print the IPOPT executable and version Pyomo will use for this run.
+
+    Returns:
+        A list with one header line.
+    """
+    from potpourri.solver_environment import inspect_ipopt_environment
+
+    environment = inspect_ipopt_environment()
+    if environment.executable_path is None:
+        return ["IPOPT: none found (tests that need it are skipped)"]
+    note = ""
+    if environment.is_older_than_documented:
+        note = "  <-- OLDER than documented, see docs/user-guide/solvers.md"
+    return [
+        f"IPOPT: {environment.executable_path} ({environment.version_text}){note}"
+    ]
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Turn "solver executable not installed" failures into skips.
+
+    A test that needs a local solver (IPOPT, GLPK, ...) cannot say anything
+    about the code when the executable is absent, so it is reported as
+    skipped with the reason instead of failed. Only the Pyomo
+    `ApplicationError` that states the missing executable is converted; every
+    other error, including a solver that is present but fails, still fails.
+    """
+    outcome = yield
+    report = outcome.get_result()
+    if call.when != "call" and call.when != "setup":
+        return
+    if not report.failed:
+        return
+    if call.excinfo is None:
+        return
+    exception_text = str(call.excinfo.value)
+    if MISSING_SOLVER_MESSAGE not in exception_text:
+        return
+    report.outcome = "skipped"
+    reason = f"solver executable not installed: {exception_text.strip()}"
+    report.longrepr = (str(item.path), item.location[1] or 0, reason)
+
+
 @pytest.fixture(scope="session")
 def neos():
     """Solve a model on NEOS, skipping the test when the service fails us.

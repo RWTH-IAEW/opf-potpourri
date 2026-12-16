@@ -1169,6 +1169,108 @@ def warn_if_outside_exact_range(
     return True
 
 
+@dataclass
+class HostingCapacityQuLines:
+    """Straight Q(U) lines of the simplified hosting-capacity check.
+
+    Each line gives a reactive-to-active power ratio `Q/P` (dimensionless,
+    generator-positive: positive is capacitive, i.e. feeding Q into the
+    grid) as a function of the bus voltage `v` in p.u.:
+    `Q/P = slope_per_pu * v + intercept`.
+
+    Attributes:
+        upper_slope_per_pu: Slope of the upper line in `Q/P` per p.u. voltage
+            (negative: the capacitive limit falls with rising voltage).
+        upper_intercept: Intercept of the upper line (`Q/P` at 0 p.u.).
+        lower_slope_per_pu: Slope of the lower line in `Q/P` per p.u. voltage.
+        lower_intercept: Intercept of the lower line.
+    """
+
+    upper_slope_per_pu: float
+    upper_intercept: float
+    lower_slope_per_pu: float
+    lower_intercept: float
+
+
+def hosting_capacity_qu_lines(grid_code=None) -> HostingCapacityQuLines:
+    """Derive the Q(U) lines of the hosting-capacity check from a grid code.
+
+    The grid-code Q(U) area is a hexagon: below the upper ramp the capacitive
+    limit is a flat shelf (`Q/P = hc_max`), and above the voltage point `V3`
+    it ramps down to its inductive end value at `V4`. The hosting-capacity
+    model keeps the *widest* variant and adds, next to the flat Q(P) shelf
+    `qsG <= qp_max * psG`, one straight line through the two ends of the
+    **upper ramp** `(V3, Q/P at V3)` and `(V4, Q/P at V4)` of variant 0.
+    Together the two constraints reproduce the documented upper boundary
+    exactly between `V1` and `V4` (the minimum of shelf and ramp line);
+    above `V4` the line keeps falling instead of staying flat, which is
+    slightly tighter than the grid code (conservative).
+
+    The lower line runs through the ends `(V1, ...)` and `(V2, ...)` of the
+    **lower ramp** of the widest inductive variant (the last one) and is used
+    together with the flat shelf `qsG >= qp_min * psG` (the maximum of both).
+    Below `V1` the line rises above the grid-code shelf, again slightly
+    tighter than the code.
+
+    Args:
+        grid_code: A [`GridCode`][potpourri.technologies.q_control.GridCode],
+            a registry name or `None` for the default (VDE-AR-N 4120).
+
+    Returns:
+        The two lines as a
+        [`HostingCapacityQuLines`][potpourri.technologies.q_control.HostingCapacityQuLines].
+    """
+    code = resolve_grid_code(grid_code)
+    voltage_points_pu = code.vqu_v_points
+    reactive_ratio = code.vqu_q_max
+    last_variant = reactive_ratio.shape[1] - 1
+
+    upper_start_voltage_pu = float(voltage_points_pu[1, 0])
+    upper_end_voltage_pu = float(voltage_points_pu[1, 1])
+    upper_start_ratio = float(reactive_ratio[0, 0])
+    upper_end_ratio = float(reactive_ratio[1, 0])
+    upper_slope_per_pu = (upper_end_ratio - upper_start_ratio) / (
+        upper_end_voltage_pu - upper_start_voltage_pu
+    )
+    upper_intercept = upper_start_ratio - upper_slope_per_pu * (
+        upper_start_voltage_pu
+    )
+
+    lower_start_voltage_pu = float(voltage_points_pu[0, 0])
+    lower_end_voltage_pu = float(voltage_points_pu[0, 1])
+    lower_start_ratio = float(reactive_ratio[0, last_variant])
+    lower_end_ratio = float(reactive_ratio[1, last_variant])
+    lower_slope_per_pu = (lower_end_ratio - lower_start_ratio) / (
+        lower_end_voltage_pu - lower_start_voltage_pu
+    )
+    lower_intercept = lower_start_ratio - lower_slope_per_pu * (
+        lower_start_voltage_pu
+    )
+
+    return HostingCapacityQuLines(
+        upper_slope_per_pu=upper_slope_per_pu,
+        upper_intercept=upper_intercept,
+        lower_slope_per_pu=lower_slope_per_pu,
+        lower_intercept=lower_intercept,
+    )
+
+
+def hosting_capacity_q_bounds(grid_code=None):
+    """Return the flat Q(P) shelves `(q_max, q_min)` of the HC check.
+
+    Args:
+        grid_code: A `GridCode`, a registry name or `None` for the default.
+
+    Returns:
+        Tuple `(q_max, q_min)` of `Q/P` ratios (dimensionless): the widest
+        capacitive (positive) and the widest inductive (negative) value the
+        code offers.
+    """
+    code = resolve_grid_code(grid_code)
+    reactive_ratio = code.vqu_q_max
+    return float(reactive_ratio[0].max()), float(reactive_ratio[1].min())
+
+
 def compute_q_curves(grid_code=None) -> pd.DataFrame:
     """Return the sloped-segment parameters of the Q(P) and Q(U) bounds.
 

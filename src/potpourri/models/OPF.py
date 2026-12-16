@@ -234,7 +234,24 @@ class OPF(OLTCControlMixin, ShuntControlMixin, Basemodel):
 
         Calculates line apparent power limits (SLmax) and transformer limits
         (SLmaxT), then reads generator, static generator, and demand limits.
+
+        Args:
+            **kwargs: No options are consumed here. Anything left over has
+                been forwarded from `add_OPF` without a consumer, so it is
+                rejected rather than ignored -- silently swallowing, e.g.,
+                `thermal_limit` on the DC path made an option look supported
+                when it changed nothing.
+
+        Raises:
+            TypeError: If any keyword argument reaches this point.
         """
+        if kwargs:
+            unsupported = ", ".join(sorted(kwargs))
+            raise TypeError(
+                f"{type(self).__name__}.add_OPF() got unsupported option(s): "
+                f"{unsupported}. This formulation has no consumer for them, "
+                "so they would have changed nothing."
+            )
         max_load = (
             self.net.line.max_loading_percent.values
             if "max_loading_percent" in self.net.line
@@ -390,6 +407,15 @@ class OPF(OLTCControlMixin, ShuntControlMixin, Basemodel):
         def PD_Constraint(model, d):
             """Bound a controllable load's active power, freeing it first.
 
+            The rule **unfixes** `pD[d]` before returning, so the value the
+            base model pinned becomes a decision variable and the optimiser
+            can move it within `min_p_mw` ... `max_p_mw`. Without that the
+            bounds would apply to a variable the solver cannot move. Loads
+            that are not controllable stay fixed at their base value.
+
+            Sign convention: load-positive, so a larger `pD` means more
+            consumption; the bounds are p.u. on the system base.
+
             Args:
                 model: The Pyomo model being built.
                 d: Load index from the controllable subset.
@@ -397,4 +423,5 @@ class OPF(OLTCControlMixin, ShuntControlMixin, Basemodel):
             Returns:
                 The Pyomo ranged 3-tuple `(lower, pD, upper)`.
             """
+            model.pD[d].unfix()
             return model.PDmin[d], model.pD[d], model.PDmax[d]

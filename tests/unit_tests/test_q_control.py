@@ -535,26 +535,26 @@ def test_hc_defaults_track_the_default_grid_code():
 
 
 def test_hc_slopes_are_pinned():
-    """Regression: the Q(U) hosting-capacity slopes.
+    """Regression: the Q(U) hosting-capacity lines.
 
-    These shifted in 0.4.1 only because the capability table moved from
-    two-decimal literals to the standard's own values (0.48 -> 0.484322);
-    the derivation is unchanged.
+    The lines pass through the ends of the documented ramps of the 4120
+    capability area: the upper line through (V3, 0.484322) and
+    (V4, -0.227902), the lower line through (V1, 0.328684) and
+    (V2, -0.410775). Before the audit fix (CTL-F06) both used the wrong
+    voltage points (V1..V3), which the former values -3.2644 / 4.0454
+    encoded.
     """
-    code = qc.DEFAULT_GRID_CODE
-    x, y = code.vqu_v_points, code.vqu_q_max
-    hc_max, _ = windpower._hc_q_bounds(code)
-    last = y.shape[1] - 1
+    lines = qc.hosting_capacity_qu_lines(qc.DEFAULT_GRID_CODE)
+    v1, v2, v3, v4 = np.array([96, 103, 120, 127]) / 110.0
 
-    m_qu_max = (hc_max + abs(y[1, 0])) / (x[0, 0] - x[1, 0])
-    qu_max = -m_qu_max * x[1, 0] + hc_max
-    m_qu_min = (abs(y[0, last]) + abs(y[1, last])) / (x[0, 0] - x[1, 0])
-    qu_min = -m_qu_min * x[0, 0] + y[0, last]
-
-    assert m_qu_max == pytest.approx(-3.2643600000000004, abs=1e-12)
-    assert qu_max == pytest.approx(4.045442, abs=1e-12)
-    assert m_qu_min == pytest.approx(-3.3891870833333337, abs=1e-12)
-    assert qu_min == pytest.approx(3.2865200000000003, abs=1e-12)
+    upper_slope = (-0.227902 - 0.484322) / (v4 - v3)
+    assert lines.upper_slope_per_pu == pytest.approx(upper_slope, abs=1e-5)
+    upper_at_v3 = lines.upper_slope_per_pu * v3 + lines.upper_intercept
+    assert upper_at_v3 == pytest.approx(0.484322, abs=1e-9)
+    lower_slope = (-0.410775 - 0.328684) / (v2 - v1)
+    assert lines.lower_slope_per_pu == pytest.approx(lower_slope, abs=1e-5)
+    lower_at_v1 = lines.lower_slope_per_pu * v1 + lines.lower_intercept
+    assert lower_at_v1 == pytest.approx(0.328684, abs=1e-9)
 
 
 def test_windpower_q_curves_come_from_the_registry():

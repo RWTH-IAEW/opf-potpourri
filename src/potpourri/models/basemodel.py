@@ -71,15 +71,27 @@ from loguru import logger
 # namespace; pandapower.toolbox carries it on every version we support.
 from pandapower.toolbox import create_continuous_bus_index
 
+from potpourri.models.ignored_inputs import warn_if_loads_are_voltage_dependent
 from potpourri.models.bound_presolve import limits_as_bounds_for_solve
+from potpourri.models.bus_labels import BUS_ORIGIN_KEY
+from potpourri.models.input_checks import check_network_is_supported
 from potpourri.models.pyo_to_net import pyo_sol_to_net_res
-from potpourri.models.solver_guard import check_integrality_support
-
-#: Key under which `preprocess_grid` stores `{caller bus index: model bus
-#: index}` on the preprocessed network. Read it through
-#: `potpourri.diagnostics.mappings`, which also handles the models that do
-#: no preprocessing at all.
-BUS_ORIGIN_KEY = "_potpourri_bus_origin"
+from potpourri.models.sgen_labels import normalise_sgen_index
+from potpourri.models.solver_guard import (
+    check_energised_islands_have_reference,
+    check_integrality_support,
+    handle_non_optimal_termination,
+)
+from potpourri.solver_environment import (
+    check_ipopt_environment_before_first_solve,
+)
+from potpourri.validation.core import validate_solution
+from potpourri.validation.evidence import (
+    begin_solve_attempt,
+    capture_input_snapshot,
+    finish_solve_attempt,
+    record_export,
+)
 
 #: Key under which a caller can store the transformer model (`"t"` or `"pi"`)
 #: that the base power flow builds the `ppc` branch table with. Absent means
@@ -89,6 +101,11 @@ BUS_ORIGIN_KEY = "_potpourri_bus_origin"
 #: impedance (about $b x / 4$ relative, 0.1 % on PGLib case300_ieee), which
 #: shows up as a power-balance residual of the order of 0.1 MW.
 TRAFO_MODEL_KEY = "_potpourri_trafo_model"
+
+#: Key under which `potpourri.benchmarks.load_pglib_case` stores the case name
+#: (a string) on the network. `ACOPF.add_OPF` reads it to warn when a PGLib
+#: network is solved without the benchmark's thermal and angle limits.
+PGLIB_CASE_KEY = "_potpourri_pglib_case"
 
 
 class Basemodel:
@@ -115,7 +132,11 @@ class Basemodel:
         if not isinstance(net, pp.pandapowerNet):
             raise ValueError("Input network must be a pandapower network.")
         # Make sure bus-to-bus switches are handled correctly by merging them
+        check_network_is_supported(net)
         self.net = preprocess_grid(copy.deepcopy(net))
+        # The model addresses sgens by position 0..n-1; the caller's labels
+        # are kept in the network copy and restored when results are written.
+        normalise_sgen_index(self.net)
         self._run_base_power_flow()
 
         # --- pyo.Sets ---
@@ -176,7 +197,12 @@ class Basemodel:
             self.net.load.p_mw * self.net.load.scaling / self.baseMVA
         )
 
-        self.GB_data = self.net.shunt.p_mw * self.net.shunt.step / self.baseMVA
+        self.GB_data = (
+            self.net.shunt.p_mw
+            * self.net.shunt.step
+            * shunt_rated_voltage_factor(self.net)
+            / self.baseMVA
+        )
 
         # --- generation ---
         pg = self.net._ppc["gen"][:, 1] / self.baseMVA
@@ -313,6 +339,10 @@ class Basemodel:
             self.bus_trafo_dict[(int(trafo_idx), 1)] = int(hv_bus[row])
             self.bus_trafo_dict[(int(trafo_idx), 2)] = int(lv_bus[row])
 
+        # Input data for validate_solution, copied before any model layer
+        # or device can change a column.
+        capture_input_snapshot(self)
+
     def _run_base_power_flow(self):
         """Run the power flow that supplies the ``ppc`` tables and the start.
 
@@ -330,6 +360,7 @@ class Basemodel:
            power flow both divide by ``1/x``. The tables are then built
            without a power flow and the start is flat.
         """
+        warn_if_loads_are_voltage_dependent(self.net)
         try:
             pp.runpp(
                 self.net,
@@ -707,11 +738,31 @@ class Basemodel:
                 ``{"max_iter": 10000}`` to raise IPOPT's iteration cap).
 
         Raises:
-            ValueError: If solver settings are invalid or the solver fails.
+            ValueError: If solver settings are invalid or the solver fails,
+                or if an energised island (a bus with in-service elements)
+                has no reference bus.
+
+        Note:
+            If the solver does not end with an optimal termination
+            (infeasible, iteration or time limit), `solve()` still returns
+            the solver results and raises nothing, but it emits a
+            `UserWarning` and, for `to_net=True`, sets every numeric value
+            of `net.res_*` to NaN, so results of the base case or of an
+            earlier solve cannot be mistaken for the new dispatch. The
+            variable values on `self.model` are the solver's last iterate
+            and are **not** a valid dispatch. `validate_solution()` reports
+            the state as FAIL or INCOMPLETE.
         """
+        # Withdraw the evidence of the previous solve before anything can
+        # raise, so a failing attempt cannot inherit an earlier success.
+        begin_solve_attempt(
+            self, solver, load_solutions, relax_integrality, to_net
+        )
+        check_ipopt_environment_before_first_solve(solver)
         logger.info(
             "Solving model '{}' with solver '{}'", self.model.name, solver
         )
+        check_energised_islands_have_reference(self)
         check_integrality_support(
             self.model, solver, relax_integrality, neos_opt=neos_opt
         )
@@ -791,6 +842,8 @@ class Basemodel:
                     tee=print_solver_output,
                 )
 
+        finish_solve_attempt(self, getattr(self, "results", None))
+
         # Only the termination check is guarded: a result object without a
         # solver status is a solver-interface problem, not a modelling one.
         # The mapping call below must NOT be inside the guard — an
@@ -809,16 +862,47 @@ class Basemodel:
             )
             if to_net:
                 pyo_sol_to_net_res(self.net, self.model)
+                record_export(self, None)
                 logger.debug("Solution mapped to net.res_*")
         else:
-            logger.warning(
-                "Solver did not reach optimal termination for model '{}'"
-                " (condition: {})",
-                self.model.name,
-                self.results.solver.termination_condition,
+            handle_non_optimal_termination(
+                self.net, self.results, to_net, self.model.name
             )
 
         return self.results
+
+    def validate_solution(
+        self,
+        *,
+        level="physical",
+        reference_steps=None,
+        tolerances=None,
+        max_issues=100,
+    ):
+        """Validate the current solution of this model object.
+
+        Explicit and free of side effects: no solve, no `map_to_net`, no
+        change of any value; a power flow runs only for
+        `level="reference"`. A PASS is not an optimality certificate. See
+        [`validate_solution`][potpourri.validation.core.validate_solution]
+        for the levels and the status rules.
+
+        Args:
+            level: `"model"`, `"physical"` (default) or `"reference"`.
+            reference_steps: Must be None for a single-period model.
+            tolerances: A `ValidationTolerances`; None for the defaults.
+            max_issues: Number of detailed findings to keep.
+
+        Returns:
+            A `ValidationReport`.
+        """
+        return validate_solution(
+            self,
+            level=level,
+            reference_steps=reference_steps,
+            tolerances=tolerances,
+            max_issues=max_issues,
+        )
 
     def change_vals(self, key, value):
         """Set all indices of a named Pyomo component to value."""
@@ -1147,7 +1231,49 @@ _BR_B = 4  # pandapower/MATPOWER idx_brch.BR_B
 _BR_G = 23  # pandapower idx_brch.BR_G (no MATPOWER counterpart)
 
 
-def branch_charging_admittance(branch):
+def shunt_rated_voltage_factor(net):
+    """Return the rated-voltage factor of every shunt, `(V_bus,n / vn_kv)**2`.
+
+    A pandapower shunt is defined by the power `p_mw` / `q_mvar` it takes
+    per step at its own rated voltage `vn_kv`. Connected to a bus with a
+    different nominal voltage `V_bus,n` it takes
+    `step * (p + j q) * (V_bus,n / vn_kv)**2 * v**2` at the per-unit bus
+    voltage `v`. This function returns the constant factor in front of
+    `v**2`, which the model multiplies into the shunt conductance and
+    susceptance data.
+
+    Args:
+        net: pandapower network with `shunt` and `bus` tables.
+
+    Returns:
+        `pandas.Series` of dimensionless factors indexed like `net.shunt`.
+        A shunt without a `vn_kv` (missing column, NaN or non-positive)
+        gets 1.0, i.e. it is taken to be rated at its bus voltage.
+    """
+    factors = []
+    has_rated_voltage = "vn_kv" in net.shunt.columns
+    for shunt_label in net.shunt.index:
+        factor = 1.0
+        if has_rated_voltage:
+            rated_voltage_kv = net.shunt.at[shunt_label, "vn_kv"]
+            if not pd.isna(rated_voltage_kv) and rated_voltage_kv > 0.0:
+                bus_label = net.shunt.at[shunt_label, "bus"]
+                bus_voltage_kv = float(net.bus.at[bus_label, "vn_kv"])
+                factor = (bus_voltage_kv / float(rated_voltage_kv)) ** 2
+        factors.append(factor)
+    return pd.Series(factors, index=net.shunt.index, dtype=float)
+
+
+#: Optional boolean column of ``net.trafo``. ``True`` marks a transformer
+#: whose magnetising branch is *capacitive* (MATPOWER ``BR_B > 0``).
+#: pandapower cannot represent that: it derives the magnetising
+#: susceptance from the absolute
+#: value of ``i0_percent`` and always makes it inductive. The PGLib loader
+#: sets the flag and `branch_charging_admittance` flips the sign again.
+CAPACITIVE_MAGNETISING_COLUMN = "capacitive_magnetising"
+
+
+def branch_charging_admittance(branch, net=None):
     """Complex charging admittance ``g_c + j·b_c`` of every ppc branch.
 
     pandapower stores the susceptance in column ``BR_B`` and, unlike
@@ -1156,16 +1282,50 @@ def branch_charging_admittance(branch):
 
     Args:
         branch: ``net._ppc["branch"]`` array.
+        net: Optional pandapower network the array belongs to. When given
+            and ``net.trafo`` carries the boolean column
+            `CAPACITIVE_MAGNETISING_COLUMN`, the susceptance of every
+            flagged transformer is made capacitive (positive), which is the
+            sign MATPOWER's ``BR_B`` had in the source file. Without the
+            column the result is unchanged.
 
     Returns:
-        Complex numpy array of length ``n_branch``.
+        Complex numpy array of length ``n_branch``; per-unit on the system
+        base, positive imaginary part = capacitive.
     """
     b_c = branch[:, _BR_B].real.astype(float)
     if branch.shape[1] > _BR_G:
         g_c = np.nan_to_num(branch[:, _BR_G].real.astype(float))
     else:
         g_c = np.zeros_like(b_c)
+    if net is not None:
+        _make_flagged_transformer_charging_capacitive(net, b_c)
     return g_c + 1j * b_c
+
+
+def _make_flagged_transformer_charging_capacitive(net, susceptance_pu):
+    """Set the sign of the flagged transformers' susceptance to capacitive.
+
+    Args:
+        net: pandapower network whose ``_ppc`` the susceptance belongs to.
+        susceptance_pu: Per-ppc-branch susceptance in p.u.; modified in
+            place. A flagged transformer's entry becomes ``+abs(value)``.
+    """
+    trafo_table = net.trafo
+    if trafo_table.empty:
+        return
+    if CAPACITIVE_MAGNETISING_COLUMN not in trafo_table.columns:
+        return
+    flags = trafo_table[CAPACITIVE_MAGNETISING_COLUMN].fillna(False)
+    branch_lookup = net._pd2ppc_lookups.get("branch", {})
+    trafo_start = len(net.line)
+    trafo_end = trafo_start + len(trafo_table)
+    first_row, last_row = branch_lookup.get("trafo", (trafo_start, trafo_end))
+    for position in range(len(trafo_table)):
+        if not bool(flags.iloc[position]):
+            continue
+        row = int(first_row) + position
+        susceptance_pu[row] = abs(susceptance_pu[row])
 
 
 _ELEMENT_BUS_COLUMNS = {

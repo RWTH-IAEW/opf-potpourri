@@ -9,6 +9,7 @@ multi-period model.
 """
 
 import math
+from dataclasses import dataclass, field
 
 import pyomo.environ as pyo
 from potpourri.technologies.flexibility import Flexibility_multi_period
@@ -18,6 +19,59 @@ from potpourri.technologies.q_control import (
     check_var_q,
     resolve_grid_code,
 )
+
+
+@dataclass
+class BatteryUnitRecord:
+    """Everything the model needs to know about one battery unit.
+
+    One record per placed battery. A model that carries several
+    [`Battery_multi_period`][potpourri.technologies.battery.Battery_multi_period]
+    groups keeps the records of all groups in one list, so the Pyomo
+    components `BAT_*` and `bat_*` always cover every unit exactly once.
+
+    Attributes:
+        pandapower_bus: pandapower bus index the unit is connected to.
+        ppc_bus: Matching ppc bus number of the nodal balance.
+        power_pu: Symmetric charge/discharge limit, p.u. on the system base.
+        soc_max: Maximum state of charge, fraction of capacity.
+        soc_min: Minimum state of charge, fraction of capacity.
+        capacity_pu_h: Energy capacity, p.u. times hours.
+        efficiency: One-way charge/discharge efficiency, 0 to 1.
+        initial_soc_fraction: Initial SOC as a fraction of `soc_max`.
+        terminal_soc: `"cyclic"`, a fixed SOC fraction, or `None` (free).
+        s_inv_pu: Converter apparent-power rating, p.u.
+        tan_phi: Power-factor floor as tan(arccos(cos_phi_min)), or `None`.
+        upper_qp_pieces: Affine pieces `(slope, offset)` of the upper Q(P)
+            area.
+        lower_qp_pieces: Affine pieces of the lower Q(P) area.
+        upper_qu_pieces: Affine pieces of the upper Q(U) area.
+        lower_qu_pieces: Affine pieces of the lower Q(U) area.
+    """
+
+    pandapower_bus: int
+    ppc_bus: int
+    power_pu: float
+    soc_max: float
+    soc_min: float
+    capacity_pu_h: float
+    efficiency: float
+    initial_soc_fraction: float
+    terminal_soc: object
+    s_inv_pu: float
+    tan_phi: object = None
+    upper_qp_pieces: list = field(default_factory=list)
+    lower_qp_pieces: list = field(default_factory=list)
+    upper_qu_pieces: list = field(default_factory=list)
+    lower_qu_pieces: list = field(default_factory=list)
+
+
+#: Attribute on the Pyomo model holding the list of all `BatteryUnitRecord`.
+_UNIT_RECORDS_ATTRIBUTE = "_battery_unit_records"
+#: Attribute on the Pyomo model holding the battery groups already attached.
+_GROUPS_ATTRIBUTE = "_battery_groups"
+#: Attribute on the Pyomo model holding the balance terms of the batteries.
+_BALANCE_TERMS_ATTRIBUTE = "_battery_balance_terms"
 
 
 class Battery_multi_period(Flexibility_multi_period):
@@ -118,6 +172,9 @@ class Battery_multi_period(Flexibility_multi_period):
         )
         battery.get_all(model)
     """
+
+    #: Several battery groups merge their units into one set of components.
+    supports_several_groups = True
 
     # Default penetration levels per scenario (percentage of non-slack buses)
     SCENARIO_PENETRATION: dict[int, float] = {0: 1.0, 1: 7.9, 2: 9.9, 3: 10.6}
@@ -221,73 +278,231 @@ class Battery_multi_period(Flexibility_multi_period):
 
         Attach battery sets, parameters, variables, and constraints to the
         model, and couple its power into the nodal balance.
+
+        Several battery groups may be attached to one model, each through its
+        own `Battery_multi_period` object. The groups share the components
+        `BAT`, `BAT_bus`, `BAT_P*`, `BAT_SOC*` ...: the units of a later group
+        are appended to the unit set (their indices continue after the units
+        already present), and every battery component is rebuilt over all
+        units. Each unit therefore appears in the nodal balance exactly once.
+
+        Raises:
+            RuntimeError: If this very object was already attached to `model`.
         """
+        attached_groups = self._attached_groups(model)
+        for attached_group in attached_groups:
+            if attached_group is self:
+                raise RuntimeError(
+                    f"{type(self).__name__} is already coupled to this "
+                    "model's real power balance. Registering again would "
+                    "double-count its power. Call get_all(model) once per "
+                    "device; use a second Battery_multi_period object for "
+                    "a second battery group."
+                )
+        attached_groups.append(self)
+
+        unit_records = self._unit_records(model)
+        unit_records.extend(self._build_unit_records(model))
+
+        self._delete_battery_components(model)
         self.get_sets(model)
         self.get_parameters(model)
         self.get_variables(model)
         self.get_all_constraints(model)
         self.couple_to_power_balance(model)
 
+    @staticmethod
+    def _attached_groups(model):
+        """Return the list of battery groups attached to `model`."""
+        if not hasattr(model, _GROUPS_ATTRIBUTE):
+            setattr(model, _GROUPS_ATTRIBUTE, [])
+        return getattr(model, _GROUPS_ATTRIBUTE)
+
+    @staticmethod
+    def _unit_records(model):
+        """Return the list of `BatteryUnitRecord` of all groups on `model`."""
+        if not hasattr(model, _UNIT_RECORDS_ATTRIBUTE):
+            setattr(model, _UNIT_RECORDS_ATTRIBUTE, [])
+        return getattr(model, _UNIT_RECORDS_ATTRIBUTE)
+
+    def _build_unit_records(self, model):
+        """Create one `BatteryUnitRecord` per battery of this group.
+
+        The capability-area pieces are evaluated here, once per unit, so the
+        constraints can later be written over all groups without knowing
+        which group a unit came from.
+
+        Args:
+            model: The Pyomo model the group is attached to. Decides whether
+                reactive-power data and Q(U) pieces are needed.
+
+        Returns:
+            list of `BatteryUnitRecord`, in the order of `random_indexes`.
+        """
+        records = []
+        has_reactive = self._has_reactive(model)
+        upper_qp_pieces = []
+        lower_qp_pieces = []
+        upper_qu_pieces = []
+        lower_qu_pieces = []
+        if has_reactive and self.bat_q_control is not None:
+            pq_area = self.grid_code.pq_area
+            qv_area = self.grid_code.qv_area
+            if self.bat_q_control in ("qp", "both"):
+                upper_qp_pieces = list(
+                    pq_area.upper_pieces(self.bat_var_q, DEFAULT_P_RANGE_PU)
+                )
+                lower_qp_pieces = list(
+                    pq_area.lower_pieces(self.bat_var_q, DEFAULT_P_RANGE_PU)
+                )
+            if self.bat_q_control in ("qu", "both") and hasattr(model, "v"):
+                voltage_span = bus_voltage_range(self.net)
+                upper_qu_pieces = list(
+                    qv_area.upper_pieces(self.bat_var_q, voltage_span)
+                )
+                lower_qu_pieces = list(
+                    qv_area.lower_pieces(self.bat_var_q, voltage_span)
+                )
+        for pandapower_bus in self.random_indexes:
+            record = BatteryUnitRecord(
+                pandapower_bus=int(pandapower_bus),
+                ppc_bus=int(self.bus_lookup[int(pandapower_bus)]),
+                power_pu=self.bat_power,
+                soc_max=self.bat_soc_max,
+                soc_min=self.bat_soc_min,
+                capacity_pu_h=self.bat_cap,
+                efficiency=self.bat_efficiency,
+                initial_soc_fraction=self.bat_initial_soc_fraction,
+                terminal_soc=self.bat_terminal_soc,
+                s_inv_pu=self.bat_s_inv,
+                tan_phi=self.bat_tan_phi,
+                upper_qp_pieces=upper_qp_pieces,
+                lower_qp_pieces=lower_qp_pieces,
+                upper_qu_pieces=upper_qu_pieces,
+                lower_qu_pieces=lower_qu_pieces,
+            )
+            records.append(record)
+        return records
+
+    @staticmethod
+    def _delete_battery_components(model):
+        """Remove every battery component so it can be rebuilt over all units.
+
+        Pyomo only warns when a component name is reused, and the old
+        component would then keep living inside expressions built earlier.
+        Deleting first makes the rebuild explicit.
+        """
+        names_to_delete = []
+        for name in model.component_map().keys():
+            if name == "BAT" or name.startswith(("BAT_", "bat_")):
+                names_to_delete.append(name)
+        for name in names_to_delete:
+            model.del_component(name)
+
     def couple_to_power_balance(self, model):
-        """Register the battery's net power with the nodal balance.
+        """Register the net power of all battery units with the nodal balance.
 
         ``BAT_P = BAT_Pchg - BAT_Pdis`` is already in the load sign convention
         — positive while charging, i.e. a load on the grid — so it enters the
         balance with a ``+`` and needs no sign flip. The balance is rebuilt by
-        ``add_OPF``, so this works whether the battery is attached before or
-        after the OPF constraints.
+        ``add_OPF``, and also right away when the battery is attached after
+        ``add_OPF``, so the order of the two calls does not matter.
 
         ``BAT_Q`` is a generator-convention injection like ``qsG`` — positive
         is capacitive — so it enters the load-convention balance with a ``-``.
         It exists only on model kinds that have a reactive balance.
+
+        With several battery groups the terms of the earlier groups are
+        replaced by one term that covers all units, so no unit is counted
+        twice.
         """
-        self.register_kcl_real(
-            model, self.bus_term(model, model.BAT_bus, "BAT_P", sign=1.0)
-        )
+        self._remove_earlier_balance_terms(model)
+        real_term = self.bus_term(model, model.BAT_bus, "BAT_P", sign=1.0)
+        self.register_kcl_real(model, real_term)
+        registered_terms = [real_term]
         if self._has_reactive(model):
-            self.register_kcl_reactive(
-                model, self.bus_term(model, model.BAT_bus, "BAT_Q", sign=-1.0)
+            reactive_term = self.bus_term(
+                model, model.BAT_bus, "BAT_Q", sign=-1.0
             )
+            self.register_kcl_reactive(model, reactive_term)
+            registered_terms.append(reactive_term)
+        setattr(model, _BALANCE_TERMS_ATTRIBUTE, registered_terms)
+
+    def _remove_earlier_balance_terms(self, model):
+        """Drop the balance terms an earlier battery group registered."""
+        if not hasattr(model, _BALANCE_TERMS_ATTRIBUTE):
+            return
+        earlier_terms = getattr(model, _BALANCE_TERMS_ATTRIBUTE)
+        real_terms = self.kcl_terms(model)
+        reactive_terms = self.kcl_terms(model, reactive=True)
+        for term in earlier_terms:
+            if term in real_terms:
+                real_terms.remove(term)
+            if term in reactive_terms:
+                reactive_terms.remove(term)
 
     def get_sets(self, model):
-        """Define BAT and BAT_bus sets from randomly placed batteries."""
+        """Define BAT and BAT_bus over the units of all attached groups."""
         super().get_sets(model)
-        model.BAT = pyo.Set(initialize=list(range(len(self.random_indexes))))
-        model.BAT_bus = pyo.Set(
-            initialize=list(enumerate(self.random_indexes))
-        )
+        unit_records = self._unit_records(model)
+        unit_indices = list(range(len(unit_records)))
+        bus_pairs = []
+        for unit_index in unit_indices:
+            bus_pairs.append(
+                (unit_index, unit_records[unit_index].pandapower_bus)
+            )
+        model.BAT = pyo.Set(initialize=unit_indices)
+        model.BAT_bus = pyo.Set(initialize=bus_pairs)
         return True
 
     def get_parameters(self, model):
         """Attach the battery power, SOC, capacity and efficiency data."""
+        unit_records = self._unit_records(model)
+        power_pu = {}
+        soc_max = {}
+        soc_min = {}
+        capacity_pu_h = {}
+        efficiency = {}
+        initial_soc = {}
+        s_inv_pu = {}
+        for unit_index in range(len(unit_records)):
+            record = unit_records[unit_index]
+            power_pu[unit_index] = record.power_pu
+            soc_max[unit_index] = record.soc_max
+            soc_min[unit_index] = record.soc_min
+            capacity_pu_h[unit_index] = record.capacity_pu_h
+            efficiency[unit_index] = record.efficiency
+            initial_soc[unit_index] = (
+                record.initial_soc_fraction * record.soc_max
+            )
+            s_inv_pu[unit_index] = record.s_inv_pu
+        negative_power_pu = {}
+        for unit_index in power_pu:
+            negative_power_pu[unit_index] = -power_pu[unit_index]
+
         model.BAT_Pmax = pyo.Param(
-            model.BAT, within=pyo.Reals, initialize=self.bat_power
+            model.BAT, within=pyo.Reals, initialize=power_pu
         )
         model.BAT_Pmin = pyo.Param(
-            model.BAT, within=pyo.Reals, initialize=-self.bat_power
+            model.BAT, within=pyo.Reals, initialize=negative_power_pu
         )
         model.BAT_SOCmax = pyo.Param(
-            model.BAT, within=pyo.Reals, initialize=self.bat_soc_max
+            model.BAT, within=pyo.Reals, initialize=soc_max
         )
         model.BAT_SOCmin = pyo.Param(
-            model.BAT, within=pyo.Reals, initialize=self.bat_soc_min
+            model.BAT, within=pyo.Reals, initialize=soc_min
         )
         model.BAT_Cap = pyo.Param(
-            model.BAT, within=pyo.Reals, initialize=self.bat_cap
+            model.BAT, within=pyo.Reals, initialize=capacity_pu_h
         )
         model.BAT_Eff = pyo.Param(
-            model.BAT, within=pyo.Reals, initialize=self.bat_efficiency
+            model.BAT, within=pyo.Reals, initialize=efficiency
         )
         model.BAT_SOC_init = pyo.Param(
-            model.BAT,
-            within=pyo.Reals,
-            initialize={
-                b: self.bat_initial_soc_fraction * self.bat_soc_max
-                for b in range(len(self.random_indexes))
-            },
+            model.BAT, within=pyo.Reals, initialize=initial_soc
         )
         model.BAT_Sinv = pyo.Param(
-            model.BAT, within=pyo.NonNegativeReals, initialize=self.bat_s_inv
+            model.BAT, within=pyo.NonNegativeReals, initialize=s_inv_pu
         )
         return True
 
@@ -322,15 +537,21 @@ class Battery_multi_period(Flexibility_multi_period):
         which cost the optimiser the no-battery solution as a fallback and let
         it settle on a *worse* objective than the same model without a battery.
         """
-        idle_soc = self.bat_initial_soc_fraction * self.bat_soc_max
+        unit_records = self._unit_records(model)
         model.BAT_Pchg = pyo.Var(
             model.BAT, model.T, domain=pyo.NonNegativeReals, initialize=0.0
         )
         model.BAT_Pdis = pyo.Var(
             model.BAT, model.T, domain=pyo.NonNegativeReals, initialize=0.0
         )
+
+        def idle_soc_of_unit(model, unit_index, time_index):
+            """Idle state of charge of one unit: the initial SOC, unchanged."""
+            record = unit_records[unit_index]
+            return record.initial_soc_fraction * record.soc_max
+
         model.BAT_SOC = pyo.Var(
-            model.BAT, model.T, domain=pyo.Reals, initialize=idle_soc
+            model.BAT, model.T, domain=pyo.Reals, initialize=idle_soc_of_unit
         )
 
         @model.Expression(model.BAT, model.T)
@@ -360,12 +581,17 @@ class Battery_multi_period(Flexibility_multi_period):
         # wander far outside on the nonconvex AC problem and report a locally
         # infeasible point on models that are feasible.
         if self._has_reactive(model):
-            s_inv = self.bat_s_inv
+
+            def inverter_bounds(model, unit_index, time_index):
+                """Box [-S_inv, +S_inv] of one unit's reactive power, p.u."""
+                s_inv_pu = unit_records[unit_index].s_inv_pu
+                return (-s_inv_pu, s_inv_pu)
+
             model.BAT_Q = pyo.Var(
                 model.BAT,
                 model.T,
                 domain=pyo.Reals,
-                bounds=(-s_inv, s_inv),
+                bounds=inverter_bounds,
                 initialize=0.0,
             )
         return True
@@ -431,11 +657,13 @@ class Battery_multi_period(Flexibility_multi_period):
 
         @model.Constraint(model.BAT, model.T)
         def bat_soc_con(model, b, t):
-            """Pin the initial state of charge, bound it afterwards.
+            """Bound the state of charge at the end of every step.
 
-            At the first step the SOC is fixed to `BAT_SOC_init`, which is what
-            anchors the whole trajectory; at every later step it is only
-            required to stay inside $[SOC_{min}, SOC_{max}]$.
+            `BAT_SOC[b, t]` is the state of charge at the **end** of step `t`,
+            for the first step as for every other. The starting point of the
+            horizon is the parameter `BAT_SOC_init`, which enters the balance
+            of the first step (see `bat_soc_update_con`) rather than being
+            copied into a variable.
 
             Args:
                 model: The multi-period model being extended.
@@ -443,11 +671,9 @@ class Battery_multi_period(Flexibility_multi_period):
                 t: Time index from `model.T`.
 
             Returns:
-                An equality at the first time step, otherwise the ranged
-                3-tuple `(SOCmin, SOC, SOCmax)`. SOC is a fraction in $[0, 1]$.
+                The ranged 3-tuple `(SOCmin, SOC, SOCmax)`. SOC is a fraction
+                in $[0, 1]$.
             """
-            if t == model.T.at(1):
-                return model.BAT_SOC[b, t] == model.BAT_SOC_init[b]
             return (
                 model.BAT_SOCmin[b],
                 model.BAT_SOC[b, t],
@@ -465,6 +691,12 @@ class Battery_multi_period(Flexibility_multi_period):
             a battery cannot be modelled one snapshot at a time. Note $\eta$ is
             the **one-way** efficiency: a full cycle returns $\eta^2$.
 
+            At the first step $SOC_{t-1}$ is `BAT_SOC_init`, so the power of
+            the first step counts like every other. Pinning the first-step SOC
+            to the initial value instead would leave that step's energy
+            unaccounted for, and a cyclic terminal condition would then close
+            the books over the remaining steps only.
+
             Units: SOC is a fraction, powers are p.u., $\Delta t$ is in hours,
             so the quotient is dimensionless.
 
@@ -474,17 +706,17 @@ class Battery_multi_period(Flexibility_multi_period):
                 t: Time index from `model.T`.
 
             Returns:
-                A Pyomo equality expression, or `Constraint.Skip` at the first
-                step, which has no predecessor and is pinned by `bat_soc_con`
-                instead.
+                A Pyomo equality expression.
             """
-            if t == model.T.at(1):
-                return pyo.Constraint.Skip
+            if t == model.T.first():
+                previous_soc = model.BAT_SOC_init[b]
+            else:
+                previous_soc = model.BAT_SOC[b, model.T.prev(t)]
             # η on the way in, 1/η on the way out: a charge/discharge cycle
             # of equal grid-side energy loses (1 - η²) of it.
             return (
                 model.BAT_SOC[b, t]
-                == model.BAT_SOC[b, t - 1]
+                == previous_soc
                 + model.deltaT
                 * (
                     model.BAT_Eff[b] * model.BAT_Pchg[b, t]
@@ -493,16 +725,24 @@ class Battery_multi_period(Flexibility_multi_period):
                 / model.BAT_Cap[b]
             )
 
-        if self.bat_terminal_soc is not None:
+        unit_records = self._unit_records(model)
+        units_with_terminal = []
+        for unit_index in range(len(unit_records)):
+            if unit_records[unit_index].terminal_soc is not None:
+                units_with_terminal.append(unit_index)
+        if units_with_terminal:
+            model.BAT_terminal_units = pyo.Set(
+                initialize=units_with_terminal, within=model.BAT
+            )
 
-            @model.Constraint(model.BAT)
+            @model.Constraint(model.BAT_terminal_units)
             def bat_terminal_soc_con(model, b):
                 """Impose the terminal state of charge of battery `b`.
 
-                Added only when `bat_terminal_soc` was given. `"cyclic"` closes
-                the horizon by requiring the final SOC to equal the initial
-                one, so the schedule can be repeated; a float pins it to that
-                value.
+                Added for the units that were given a terminal condition.
+                `"cyclic"` closes the horizon by requiring the final SOC to
+                equal the initial one, so the schedule can be repeated; a
+                float pins it to that value.
 
                 Without this the optimiser will happily empty the battery by
                 the last step, since stored energy has no value at the
@@ -510,15 +750,16 @@ class Battery_multi_period(Flexibility_multi_period):
 
                 Args:
                     model: The multi-period model being extended.
-                    b: Battery index from `model.BAT`.
+                    b: Battery index from `model.BAT_terminal_units`.
 
                 Returns:
                     A Pyomo equality expression on the last time step.
                 """
                 last = model.T.last()
-                if self.bat_terminal_soc == "cyclic":
+                terminal_soc = unit_records[b].terminal_soc
+                if terminal_soc == "cyclic":
                     return model.BAT_SOC[b, last] == model.BAT_SOC_init[b]
-                return model.BAT_SOC[b, last] == self.bat_terminal_soc
+                return model.BAT_SOC[b, last] == terminal_soc
 
         if self._has_reactive(model):
             self._add_reactive_constraints(model)
@@ -565,18 +806,30 @@ class Battery_multi_period(Flexibility_multi_period):
                 <= model.BAT_Sinv[b] ** 2
             )
 
-        if self.bat_tan_phi is not None:
+        unit_records = self._unit_records(model)
+        units_with_power_factor_floor = []
+        tan_phi_of_unit = {}
+        for unit_index in range(len(unit_records)):
+            tan_phi = unit_records[unit_index].tan_phi
+            if tan_phi is not None:
+                units_with_power_factor_floor.append(unit_index)
+                tan_phi_of_unit[unit_index] = tan_phi
+
+        if units_with_power_factor_floor:
             model.BAT_tan_phi = pyo.Param(
-                model.BAT, initialize=self.bat_tan_phi
+                model.BAT, initialize=tan_phi_of_unit
+            )
+            model.BAT_cos_phi_units = pyo.Set(
+                initialize=units_with_power_factor_floor, within=model.BAT
             )
 
-            @model.Constraint(model.BAT, model.T)
+            @model.Constraint(model.BAT_cos_phi_units, model.T)
             def bat_cos_phi_upper(model, b, t):
                 """Upper power-factor bound for battery `b` at time `t`.
 
                 Args:
                     model: The multi-period model being extended.
-                    b: Battery index from `model.BAT`.
+                    b: Battery index from `model.BAT_cos_phi_units`.
                     t: Time index from `model.T`.
 
                 Returns:
@@ -586,13 +839,13 @@ class Battery_multi_period(Flexibility_multi_period):
                     model.BAT_Pchg[b, t] + model.BAT_Pdis[b, t]
                 )
 
-            @model.Constraint(model.BAT, model.T)
+            @model.Constraint(model.BAT_cos_phi_units, model.T)
             def bat_cos_phi_lower(model, b, t):
                 """Lower power-factor bound for battery `b` at time `t`.
 
                 Args:
                     model: The multi-period model being extended.
-                    b: Battery index from `model.BAT`.
+                    b: Battery index from `model.BAT_cos_phi_units`.
                     t: Time index from `model.T`.
 
                 Returns:
@@ -602,18 +855,26 @@ class Battery_multi_period(Flexibility_multi_period):
                     model.BAT_Pchg[b, t] + model.BAT_Pdis[b, t]
                 )
 
-        if self.bat_q_control is None:
-            return
+        upper_qp_keys = []
+        lower_qp_keys = []
+        upper_qu_keys = []
+        lower_qu_keys = []
+        for unit_index in range(len(unit_records)):
+            record = unit_records[unit_index]
+            for time_index in model.T:
+                for piece_index in range(len(record.upper_qp_pieces)):
+                    upper_qp_keys.append((unit_index, time_index, piece_index))
+                for piece_index in range(len(record.lower_qp_pieces)):
+                    lower_qp_keys.append((unit_index, time_index, piece_index))
+                for piece_index in range(len(record.upper_qu_pieces)):
+                    upper_qu_keys.append((unit_index, time_index, piece_index))
+                for piece_index in range(len(record.lower_qu_pieces)):
+                    lower_qu_keys.append((unit_index, time_index, piece_index))
 
-        var_q = self.bat_var_q
-        pq_area = self.grid_code.pq_area
-        qv_area = self.grid_code.qv_area
+        if upper_qp_keys:
+            model.BAT_QP_pos_keys = pyo.Set(dimen=3, initialize=upper_qp_keys)
 
-        if self.bat_q_control in ("qp", "both"):
-            pq_hi = pq_area.upper_pieces(var_q, DEFAULT_P_RANGE_PU)
-            pq_lo = pq_area.lower_pieces(var_q, DEFAULT_P_RANGE_PU)
-
-            @model.Constraint(model.BAT, model.T, range(len(pq_hi)))
+            @model.Constraint(model.BAT_QP_pos_keys)
             def bat_QP_pos(model, b, t, k):
                 """Upper Q(P) capability piece `k` for battery `b` at time `t`.
 
@@ -629,13 +890,16 @@ class Battery_multi_period(Flexibility_multi_period):
                 Returns:
                     A Pyomo inequality expression.
                 """
-                m, c = pq_hi[k]
+                m, c = unit_records[b].upper_qp_pieces[k]
                 return (
                     model.BAT_Q[b, t]
                     <= m * model.BAT_Pdis[b, t] + c * model.BAT_Sinv[b]
                 )
 
-            @model.Constraint(model.BAT, model.T, range(len(pq_lo)))
+        if lower_qp_keys:
+            model.BAT_QP_neg_keys = pyo.Set(dimen=3, initialize=lower_qp_keys)
+
+            @model.Constraint(model.BAT_QP_neg_keys)
             def bat_QP_neg(model, b, t, k):
                 """Lower Q(P) capability piece `k` for battery `b` at time `t`.
 
@@ -648,22 +912,16 @@ class Battery_multi_period(Flexibility_multi_period):
                 Returns:
                     A Pyomo inequality expression.
                 """
-                m, c = pq_lo[k]
+                m, c = unit_records[b].lower_qp_pieces[k]
                 return (
                     model.BAT_Q[b, t]
                     >= m * model.BAT_Pdis[b, t] + c * model.BAT_Sinv[b]
                 )
 
-        if self.bat_q_control in ("qu", "both") and hasattr(model, "v"):
-            v_span = bus_voltage_range(self.net)
-            qv_hi = qv_area.upper_pieces(var_q, v_span)
-            qv_lo = qv_area.lower_pieces(var_q, v_span)
-            bat_bus = {
-                d: int(self.bus_lookup[int(pd_bus)])
-                for d, pd_bus in list(model.BAT_bus)
-            }
+        if lower_qu_keys:
+            model.BAT_QU_min_keys = pyo.Set(dimen=3, initialize=lower_qu_keys)
 
-            @model.Constraint(model.BAT, model.T, range(len(qv_lo)))
+            @model.Constraint(model.BAT_QU_min_keys)
             def bat_QU_min(model, b, t, k):
                 """Lower Q(U) capability piece `k` for battery `b` at time `t`.
 
@@ -679,14 +937,17 @@ class Battery_multi_period(Flexibility_multi_period):
                 Returns:
                     A Pyomo inequality expression.
                 """
-                m, c = qv_lo[k]
-                bus = bat_bus[b]
+                m, c = unit_records[b].lower_qu_pieces[k]
+                bus = unit_records[b].ppc_bus
                 return (
                     model.BAT_Q[b, t]
                     >= (m * model.v[bus, t] + c) * model.BAT_Sinv[b]
                 )
 
-            @model.Constraint(model.BAT, model.T, range(len(qv_hi)))
+        if upper_qu_keys:
+            model.BAT_QU_max_keys = pyo.Set(dimen=3, initialize=upper_qu_keys)
+
+            @model.Constraint(model.BAT_QU_max_keys)
             def bat_QU_max(model, b, t, k):
                 """Upper Q(U) capability piece `k` for battery `b` at time `t`.
 
@@ -699,8 +960,8 @@ class Battery_multi_period(Flexibility_multi_period):
                 Returns:
                     A Pyomo inequality expression.
                 """
-                m, c = qv_hi[k]
-                bus = bat_bus[b]
+                m, c = unit_records[b].upper_qu_pieces[k]
+                bus = unit_records[b].ppc_bus
                 return (
                     model.BAT_Q[b, t]
                     <= (m * model.v[bus, t] + c) * model.BAT_Sinv[b]

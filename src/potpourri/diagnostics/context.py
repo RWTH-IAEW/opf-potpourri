@@ -17,10 +17,39 @@ formulation then behaves correctly without this module knowing about it.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any
 
 from potpourri.diagnostics.mappings import IndexMap
+from potpourri.models.bus_labels import res_bus_by_model_bus
+
+
+def _net_with_model_numbered_res_bus(net):
+    """Return a view of the network whose `res_bus` uses the model bus numbers.
+
+    The result writer indexes `net.res_bus` by the caller's bus labels, but
+    the checks relate bus results to the model's element tables, which use
+    the model's own bus numbers. The returned shallow copy shares every
+    table with `net` except `res_bus`, so nothing the caller holds changes.
+
+    Args:
+        net: The model's network, or None.
+
+    Returns:
+        `net` itself when no relabelling applies, else a shallow copy with a
+        re-indexed `res_bus`.
+    """
+    if net is None:
+        return None
+    if net.get("res_bus") is None:
+        return net
+    model_numbered_table = res_bus_by_model_bus(net)
+    if model_numbered_table is net.res_bus:
+        return net
+    view = copy.copy(net)
+    view["res_bus"] = model_numbered_table
+    return view
 
 
 @dataclass
@@ -59,9 +88,11 @@ class DiagnosticContext:
             A ready `DiagnosticContext`. Missing pieces stay `None`; no
             check may assume the Pyomo model exists.
         """
+        net = getattr(model_obj, "net", None)
+        net = _net_with_model_numbered_res_bus(net)
         return cls(
             model_obj=model_obj,
-            net=getattr(model_obj, "net", None),
+            net=net,
             model=getattr(model_obj, "model", None),
             imap=IndexMap.from_model(model_obj),
             **kwargs,

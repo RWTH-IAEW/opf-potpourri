@@ -14,18 +14,20 @@ import numpy as np
 import pandas as pd
 import pyomo.environ as pyo
 from potpourri.models.ACOPF_base import ACOPF
+from potpourri.technologies.q_control import (
+    DEFAULT_GRID_CODE,
+    hosting_capacity_q_bounds,
+    hosting_capacity_qu_lines,
+)
 import pandapower as pp
 
-# ---------------------------------------------------------------------------
-# VDE-AR-N 4105 / BDEW grid-code Q-curve constants (110 kV, variant 0/1)
-# Shared with technologies.windpower; kept here to avoid a circular import.
-# ---------------------------------------------------------------------------
-_QU_V1 = 96.0 / 110.0  # lower voltage point (p.u.)
-_QU_V3 = 120.0 / 110.0  # upper voltage point (p.u.)
-_QU_Q_MAX_V1 = 0.48  # Q/P_n  (capacitive) at V1
-_QU_Q_MIN_V3 = -0.23  # Q/P_n  (inductive) at V3
-_QU_Q_MIN_V1 = 0.33  # Q/P_n boundary for variant 3 at V1
-_QU_Q_MAX_V3 = -0.41  # Q/P_n boundary for variant 3 at V3
+# Default Q/P shelves of the simplified hosting-capacity check: the widest
+# capacitive and inductive value of the default grid code (VDE-AR-N 4120),
+# +0.484322 / -0.410775. The Q(U) lines come from the same code, see
+# potpourri.technologies.q_control.hosting_capacity_qu_lines.
+_DEFAULT_HC_Q_MAX, _DEFAULT_HC_Q_MIN = hosting_capacity_q_bounds(
+    DEFAULT_GRID_CODE
+)
 
 
 class HC_ACOPF(ACOPF):
@@ -58,21 +60,23 @@ class HC_ACOPF(ACOPF):
         self,
         SWmax: float = 10_000.0,
         SWmin: float = 0.0,
-        qp_max: float = _QU_Q_MAX_V1,
-        qp_min: float = _QU_Q_MAX_V3,
+        qp_max: float = _DEFAULT_HC_Q_MAX,
+        qp_min: float = _DEFAULT_HC_Q_MIN,
     ):
         """Compute HC-OPF limit data from the network.
 
         Extends ACOPF._calc_opf_parameters() with apparent-power bounds and
-        Q-curve slopes for HC wind generators (VDE-AR-N 4105 grid code).
+        Q-curve slopes for HC wind generators (VDE-AR-N 4120 grid code).
 
         Args:
             SWmax: Maximum apparent power per wind generator (MVA).
             SWmin: Minimum apparent power per active wind generator (MVA).
             qp_max: Maximum Q/P ratio (capacitive) for the simplified HC
-                Q-P constraint.  Default: 0.48 (grid-code variant 0).
+                Q-P constraint.  Default: 0.484322, the widest capacitive
+                variant of VDE-AR-N 4120.
             qp_min: Minimum Q/P ratio (inductive) for the simplified HC
-                Q-P constraint.  Default: -0.41 (grid-code variant 0).
+                Q-P constraint.  Default: -0.410775, the widest inductive
+                variant of VDE-AR-N 4120.
         """
         super()._calc_opf_parameters()
 
@@ -90,15 +94,13 @@ class HC_ACOPF(ACOPF):
         self.qp_max = qp_max
         self.qp_min = qp_min
 
-        # Q(U) slopes derived from VDE-AR-N 4105 grid-code characteristic
-        self.m_qu_max = (_QU_Q_MAX_V1 + abs(_QU_Q_MIN_V3)) / (
-            _QU_V1 - _QU_V3
-        )  # variant 1
-        self.qu_max = -self.m_qu_max * _QU_V3 + _QU_Q_MAX_V1
-        self.m_qu_min = (_QU_Q_MIN_V1 + abs(_QU_Q_MAX_V3)) / (
-            _QU_V1 - _QU_V3
-        )  # variant 3
-        self.qu_min = -self.m_qu_min * _QU_V1 + _QU_Q_MIN_V1
+        # Q(U) lines through the ramps of the widest grid-code variants
+        # (see hosting_capacity_qu_lines for the derivation).
+        lines = hosting_capacity_qu_lines(DEFAULT_GRID_CODE)
+        self.m_qu_max = lines.upper_slope_per_pu
+        self.qu_max = lines.upper_intercept
+        self.m_qu_min = lines.lower_slope_per_pu
+        self.qu_min = lines.lower_intercept
 
     def add_OPF(self, **kwargs):
         """Attach HC-OPF variables and constraints to self.model.
@@ -185,6 +187,64 @@ class HC_ACOPF(ACOPF):
             )
 
         @self.model.Constraint(self.model.WIND_HC)
+        def SW_p_gate_max(model, w):
+            r"""Linear active-power gate $p \le S_{max} y_w$ of candidate `w`.
+
+            Implied by `SW_max_constraint`, but the quadratic form is
+            degenerate at $y_w = 0$ (its gradient vanishes), so an
+            interior-point solver may leave about $10^{-4}$ p.u. of "ghost"
+            power at a deselected site, which the objective then counts as
+            hosted. The linear gate forces exactly zero.
+
+            Args:
+                model: The Pyomo model being built.
+                w: Candidate index from `model.WIND_HC`.
+
+            Returns:
+                A Pyomo inequality expression.
+            """
+            return model.psG[w] <= model.SWmax[w] * model.y[w]
+
+        @self.model.Constraint(self.model.WIND_HC)
+        def SW_p_gate_min(model, w):
+            r"""Linear gate $p \ge -S_{max} y_w$, see `SW_p_gate_max`.
+
+            Args:
+                model: The Pyomo model being built.
+                w: Candidate index from `model.WIND_HC`.
+
+            Returns:
+                A Pyomo inequality expression.
+            """
+            return model.psG[w] >= -model.SWmax[w] * model.y[w]
+
+        @self.model.Constraint(self.model.WIND_HC)
+        def SW_q_gate_max(model, w):
+            r"""Linear gate $q \le S_{max} y_w$, see `SW_p_gate_max`.
+
+            Args:
+                model: The Pyomo model being built.
+                w: Candidate index from `model.WIND_HC`.
+
+            Returns:
+                A Pyomo inequality expression.
+            """
+            return model.qsG[w] <= model.SWmax[w] * model.y[w]
+
+        @self.model.Constraint(self.model.WIND_HC)
+        def SW_q_gate_min(model, w):
+            r"""Linear gate $q \ge -S_{max} y_w$, see `SW_p_gate_max`.
+
+            Args:
+                model: The Pyomo model being built.
+                w: Candidate index from `model.WIND_HC`.
+
+            Returns:
+                A Pyomo inequality expression.
+            """
+            return model.qsG[w] >= -model.SWmax[w] * model.y[w]
+
+        @self.model.Constraint(self.model.WIND_HC)
         def SW_min_constraint(model, w):
             r"""Lower apparent-power limit of candidate wind unit `w`.
 
@@ -209,7 +269,7 @@ class HC_ACOPF(ACOPF):
             self.model.psG[w].unfix()
             self.model.qsG[w].unfix()
 
-        # HC Q-P bounds (VDE-AR-N 4105; configurable via qp_min / qp_max)
+        # HC Q-P bounds (VDE-AR-N 4120; configurable via qp_min / qp_max)
         @self.model.Constraint(self.model.WIND_HC)
         def QW_min_constraint(model, w):
             r"""Lower Q(P) bound for candidate `w`.
@@ -313,6 +373,12 @@ class HC_ACOPF(ACOPF):
 
         Maximises: ε · Σ psG[w]  +  (1 - ε) · (- Σ losses)
 
+        The losses are those of the default objective: line losses
+        (`pLfrom + pLto`) and transformer losses (`pThv + pTlv`). ε = 1 asks
+        for wind infeed only, ε = 0 for minimal losses only; the default
+        objective (infeed minus losses at full weight) is not a point of
+        this family.
+
         The mutable parameter eps (default 1.0) can be updated for sensitivity
         analysis without rebuilding the model: model.eps.set_value(0.5).
         """
@@ -332,6 +398,10 @@ class HC_ACOPF(ACOPF):
             Returns:
                 A Pyomo expression; see `add_loss_obj` for the weighting.
             """
-            return model.eps * sum(model.psG[w] for w in model.WIND_HC) + (
-                1 - model.eps
-            ) * (-sum(model.pLfrom[l] + model.pLto[l] for l in model.L))
+            infeed = sum(model.psG[w] for w in model.WIND_HC)
+            line_losses = sum(model.pLfrom[l] + model.pLto[l] for l in model.L)
+            transformer_losses = sum(
+                model.pThv[t] + model.pTlv[t] for t in model.TRANSF
+            )
+            losses = line_losses + transformer_losses
+            return model.eps * infeed + (1 - model.eps) * (-losses)

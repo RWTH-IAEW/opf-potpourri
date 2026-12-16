@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import pyomo.environ as pyo
 
+from potpourri.models.sgen_labels import sgen_position_of_label
+
 
 def _ext_grid_or_gen_index(net, et: str, element: int) -> int:
     """Row index in generation_data for a poly_cost entry.
@@ -62,6 +64,9 @@ def build_poly_cost_expression(opf_model):
 
     G_idx = set(model.G)
     sG_idx = set(model.sG)
+    # poly_cost rows name the caller's sgen label; the model is indexed by
+    # position.
+    position_of_sgen_label = sgen_position_of_label(net)
     expr = 0.0
 
     for _, row in net.poly_cost.iterrows():
@@ -77,9 +82,16 @@ def build_poly_cost_expression(opf_model):
                 continue
             p_mw = model.pG[g_idx] * baseMVA
         elif et == "sgen":
-            if element not in sG_idx:
+            sgen_position = position_of_sgen_label.get(element)
+            if sgen_position is None:
+                raise ValueError(
+                    f"net.poly_cost names sgen {element}, which is not in "
+                    "net.sgen."
+                )
+            if sgen_position not in sG_idx:
+                # out of service: carries no dispatch and no cost
                 continue
-            p_mw = model.psG[element] * baseMVA
+            p_mw = model.psG[sgen_position] * baseMVA
         else:
             # storage etc. — PGLib doesn't use them; ignore silently
             continue

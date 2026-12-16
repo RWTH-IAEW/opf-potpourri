@@ -42,7 +42,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from potpourri.models.basemodel import BUS_ORIGIN_KEY
+from potpourri.models.bus_labels import BUS_ORIGIN_KEY
 
 
 @dataclass(frozen=True)

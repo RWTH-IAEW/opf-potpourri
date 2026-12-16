@@ -222,10 +222,13 @@ class HC_ACOPF_multi_period(ACOPF_multi_period):
         def OBJ_with_loss(model):
             """Weighted trade-off between wind energy and network losses.
 
-            Both terms are summed over the horizon, matching the objective
-            this replaces: a hosting-capacity answer for a multi-period
-            study is about the energy the network can absorb across the
-            window, not the power at one instant.
+            Both terms are summed over the horizon, like the objective this
+            replaces: a hosting-capacity answer for a multi-period study is
+            about the energy the network can absorb across the window, not
+            the power at one instant. Unlike that objective (`obj`), the loss
+            term counts **line losses only**; transformer losses are not
+            charged, so for `eps < 1` the two objectives rank candidates
+            differently when a transformer carries the infeed.
 
             Args:
                 model: The Pyomo model being built.
@@ -236,9 +239,15 @@ class HC_ACOPF_multi_period(ACOPF_multi_period):
             infeed = sum(
                 model.psG[w, t] for w in model.WIND_HC for t in model.T
             )
-            losses = sum(
+            line_losses = sum(
                 model.pLfrom[line, t] + model.pLto[line, t]
                 for line in model.L
                 for t in model.T
             )
+            transformer_losses = sum(
+                model.pThv[transformer, t] + model.pTlv[transformer, t]
+                for transformer in model.TRANSF
+                for t in model.T
+            )
+            losses = line_losses + transformer_losses
             return model.eps * infeed + (1 - model.eps) * (-losses)
