@@ -148,6 +148,57 @@ def latest_version_id():
     return str(newest["id"]), (newest.get("metadata") or {}).get("version")
 
 
+def find_unpublished_draft(version):
+    """Return the unpublished draft of this concept series, if there is one.
+
+    A failed upload (for example a Zenodo gateway timeout) leaves a draft
+    behind, and Zenodo then refuses ``newversion`` for the whole series. The
+    draft is resumed instead of discarded, so nothing has to be deleted.
+
+    Args:
+        version: Version string the draft must carry, e.g. ``"v0.11.0"``.
+
+    Returns:
+        The deposition dictionary of the matching draft, or None if the
+        series has no unpublished draft.
+
+    Raises:
+        SystemExit: If the series has a draft for a different version, or
+            more than one draft. Such a draft belongs to somebody else's
+            work and is not touched.
+    """
+    depositions = api(
+        "GET", f"{ZENODO_API}/deposit/depositions?status=draft&size=100"
+    )
+    drafts_of_series = []
+    for deposition in depositions or []:
+        if str(deposition.get("conceptrecid")) != CONCEPT_RECID:
+            continue
+        if deposition.get("submitted"):
+            continue
+        drafts_of_series.append(deposition)
+
+    if len(drafts_of_series) == 0:
+        return None
+    if len(drafts_of_series) > 1:
+        draft_ids = [str(draft["id"]) for draft in drafts_of_series]
+        raise SystemExit(
+            "several unpublished drafts in the series "
+            f"({', '.join(draft_ids)}); remove all but one on zenodo.org "
+            "and run again"
+        )
+
+    draft = drafts_of_series[0]
+    draft_version = (draft.get("metadata") or {}).get("version")
+    if draft_version != version:
+        raise SystemExit(
+            f"the unpublished draft {draft['id']} carries version "
+            f"{draft_version!r}, not {version!r}; finish or delete it on "
+            f"zenodo.org first"
+        )
+    return draft
+
+
 def main():
     """Archive the tagged release as a new version of the concept record.
 
@@ -196,18 +247,24 @@ def main():
         log(json.dumps(meta, indent=2)[:1500])
         return
 
-    log("creating new version draft ...")
-    newv = api(
-        "POST",
-        f"{ZENODO_API}/deposit/depositions/{latest_id}/actions/newversion",
-    )
-    draft_url = newv["links"]["latest_draft"]
-    draft = api("GET", draft_url)
+    draft = find_unpublished_draft(version)
+    if draft is None:
+        log("creating new version draft ...")
+        newv = api(
+            "POST",
+            f"{ZENODO_API}/deposit/depositions/{latest_id}/actions/newversion",
+        )
+        draft_url = newv["links"]["latest_draft"]
+        draft = api("GET", draft_url)
+    else:
+        log(f"resuming unpublished draft {draft['id']} for {version}")
+        draft = api("GET", draft["links"]["self"])
     draft_id = draft["id"]
     log(f"draft deposition {draft_id}")
 
-    # A new version inherits the previous version's files; drop them so the
-    # deposit contains only this release's archive.
+    # A new version inherits the previous version's files, and a resumed
+    # draft may hold a half-uploaded archive; drop them so the deposit
+    # contains only this release's archive.
     for f in draft.get("files", []):
         api(
             "DELETE",
