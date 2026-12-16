@@ -88,6 +88,7 @@ nav:
       - Controllable Network Equipment: user-guide/controllable-equipment.md
       - Solvers: user-guide/solvers.md
       - OPF Diagnostics: user-guide/diagnostics.md
+      - Validating a Solution: user-guide/validation.md
       - Logging: user-guide/logging.md
   - Examples:
       - Overview: scripts/examples.md
