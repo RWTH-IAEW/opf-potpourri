@@ -148,22 +148,28 @@ def latest_version_id():
     return str(newest["id"]), (newest.get("metadata") or {}).get("version")
 
 
-def find_unpublished_draft(version):
+def find_unpublished_draft(version, previous_version):
     """Return the unpublished draft of this concept series, if there is one.
 
     A failed upload (for example a Zenodo gateway timeout) leaves a draft
     behind, and Zenodo then refuses ``newversion`` for the whole series. The
     draft is resumed instead of discarded, so nothing has to be deleted.
 
+    A draft that stopped before the metadata was written carries no
+    version yet, or still the version of the record it was created from, so
+    both count as this release's own draft.
+
     Args:
-        version: Version string the draft must carry, e.g. ``"v0.11.0"``.
+        version: Version string of this release, e.g. ``"v0.11.0"``.
+        previous_version: Version of the newest published record, which a
+            fresh draft inherits until its metadata is set.
 
     Returns:
-        The deposition dictionary of the matching draft, or None if the
+        The deposition dictionary of this release's draft, or None if the
         series has no unpublished draft.
 
     Raises:
-        SystemExit: If the series has a draft for a different version, or
+        SystemExit: If the series has a draft with an unrelated version, or
             more than one draft. Such a draft belongs to somebody else's
             work and is not touched.
     """
@@ -190,10 +196,12 @@ def find_unpublished_draft(version):
 
     draft = drafts_of_series[0]
     draft_version = (draft.get("metadata") or {}).get("version")
-    if draft_version != version:
+    own_versions = [None, "", version, previous_version]
+    if draft_version not in own_versions:
         raise SystemExit(
             f"the unpublished draft {draft['id']} carries version "
-            f"{draft_version!r}, not {version!r}; finish or delete it on "
+            f"{draft_version!r}, which is neither {version!r} nor the "
+            f"published {previous_version!r}; finish or delete it on "
             f"zenodo.org first"
         )
     return draft
@@ -247,7 +255,7 @@ def main():
         log(json.dumps(meta, indent=2)[:1500])
         return
 
-    draft = find_unpublished_draft(version)
+    draft = find_unpublished_draft(version, latest_version)
     if draft is None:
         log("creating new version draft ...")
         newv = api(

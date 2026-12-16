@@ -42,7 +42,7 @@ def make_draft(identifier, version, concept="20357011", submitted=False):
     }
 
 
-def find_with_depositions(monkeypatch, depositions, version="v0.11.0"):
+def find_with_depositions(monkeypatch, depositions):
     """Run the lookup while the API answers with the given depositions."""
     script = load_release_script()
 
@@ -52,7 +52,7 @@ def find_with_depositions(monkeypatch, depositions, version="v0.11.0"):
         return depositions
 
     monkeypatch.setattr(script, "api", fake_api)
-    return script.find_unpublished_draft(version)
+    return script.find_unpublished_draft("v0.11.0", "v0.10.3")
 
 
 def test_no_draft_means_a_new_version_is_created(monkeypatch):
@@ -73,6 +73,19 @@ def test_the_draft_of_the_same_version_is_resumed(monkeypatch):
     draft = make_draft(25276872, "v0.11.0")
     found = find_with_depositions(monkeypatch, [draft])
     assert found["id"] == 25276872
+
+
+def test_a_draft_without_a_version_is_resumed(monkeypatch):
+    """The failed upload of 0.11.0 left a draft whose version was unset."""
+    draft = make_draft(25276872, None)
+    found = find_with_depositions(monkeypatch, [draft])
+    assert found["id"] == 25276872
+
+
+def test_a_draft_still_carrying_the_previous_version_is_resumed(monkeypatch):
+    draft = make_draft(6, "v0.10.3")
+    found = find_with_depositions(monkeypatch, [draft])
+    assert found["id"] == 6
 
 
 def test_a_draft_of_another_version_is_never_touched(monkeypatch):
