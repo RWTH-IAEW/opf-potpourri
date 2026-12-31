@@ -257,6 +257,15 @@ pytest                                # all tests (integration tests need IPOPT)
 Analysis and example scripts are in `scripts/`. See `scripts/README.md`
 for an overview of what each example demonstrates.
 
+## Getting help and contributing
+
+Questions about usage or the mathematics behind the models, bug reports and
+feature requests go to the [GitHub issue tracker](https://github.com/RWTH-IAEW/opf-potpourri/issues)
+(use the label `question` for questions). How to report a bug, how to propose a
+change and the code and documentation conventions are in
+[`CONTRIBUTING.md`](CONTRIBUTING.md); the code of conduct is in
+[`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+
 ---
 
 ## Authors
