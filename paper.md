@@ -5,7 +5,7 @@ tags:
   - power systems
   - optimal power flow
   - distribution grid
-  - multi-period optimisation
+  - multi-period optimization
   - battery storage
   - hosting capacity
   - feasible operation region
@@ -52,7 +52,7 @@ bibliography: paper.bib
 Flow (OPF)** in active distribution grids. It provides a modular, Pyomo-based
 [@bynum2021pyomo; @hart2011pyomo] optimisation layer that operates directly on
 pandapower [@thurner2018pandapower] network objects. The library supports both
-exact AC and linearised DC power-flow formulations and allows flexible energy
+exact AC and linearized DC power-flow formulations and allows flexible energy
 resources — including batteries, electric vehicles, heat pumps, photovoltaic
 systems, and wind generators — to be attached to a multi-period model as
 composable mix-in objects.
@@ -76,7 +76,7 @@ computation, and solver benchmarking across SimBench networks.
 
 The increasing penetration of distributed energy resources (DERs) in low- and
 medium-voltage distribution grids requires planning and operation tools that
-can jointly optimise power dispatch and network constraints over multiple time
+can jointly optimize power dispatch and network constraints over multiple time
 steps. Single-snapshot power-flow calculations, as commonly provided by tools
 such as pandapower, are not sufficient for problems in which energy storage,
 demand flexibility, or other time-coupling constraints link decisions across
@@ -84,14 +84,14 @@ hours or days.
 
 `potpourri` addresses this need by providing a Python library that:
 
-1. Bridges pandapower's network-data model and Pyomo's algebraic modelling
+1. Bridges pandapower's network-data model and Pyomo's algebraic modeling
    language, so users do not need to manually translate network tables into
-   optimisation variables and constraints.
-2. Supports both exact and linearised power-flow formulations, with the
-   flexibility to choose between AC and DC-linearised power flow.
+   optimization variables and constraints.
+2. Supports both exact and linearized power-flow formulations, with the
+   flexibility to choose between AC and DC-linearized power flow.
 3. Highly scalable and easily adaptable to specific use cases, as demonstrated here with the hosting-capacity problem or the feasible-operation-region.
 4. Supports multi-period time horizons with configurable step sizes, enabling
-   joint optimisation over full operating days, for example 96 time steps with
+   joint optimization over full operating days, for example 96 time steps with
    15-minute resolution.
 5. Provides a composable device architecture in which flexible resources are
    instantiated as independent objects that attach their own Pyomo constraints
@@ -104,7 +104,7 @@ hours or days.
 
 The library is primarily intended for power-systems researchers and
 distribution-grid engineers who are familiar with pandapower and want to add
-optimisation capabilities without writing Pyomo models from scratch.
+optimization capabilities without writing Pyomo models from scratch.
 
 # State of the field
 
@@ -115,13 +115,13 @@ on pandapower network objects, which are the common data model of the Python
 distribution-grid community and of the SimBench benchmark grids
 [@meinecke2020simbench]. Among Python tools, pandapower itself provides
 single-snapshot power flow and a single-period OPF, but no time-coupled
-optimisation and no interface for attaching storage, heat pumps or other
+optimization and no interface for attaching storage, heat pumps or other
 flexible resources to it. `oats` [@bukhsh2020oats] is a Pyomo-based OPF tool that
-provides valuable modelling concepts, but it has its own network data format
+provides valuable modeling concepts, but it has its own network data format
 and no structured interface for attaching multi-period flexible resources to a
 pandapower network.
 
-`potpourri` keeps pandapower as the data model and Pyomo as the modelling
+`potpourri` keeps pandapower as the data model and Pyomo as the modeling
 layer, and provides the missing multi-period and device-composition layer
 between them. It started from ideas and code structures of `oats` (see
 Acknowledgements) and is now a standalone package.
@@ -137,7 +137,7 @@ Acknowledgements) and is now a standalone package.
 - `Basemodel` creates a Pyomo `ConcreteModel`, maps pandapower DataFrames to
   Pyomo sets and parameters, and provides a `solve()` method.
 - `AC` and `DC` extend `Basemodel` with AC, based on full complex power-flow
-  equations, or DC, based on linearised power-flow equations.
+  equations, or DC, based on linearized power-flow equations.
 - `OPF` adds generator and load limits, line-loading limits, and objective
   functions.
 - `ACOPF = AC + OPF` and `DCOPF = DC + OPF` combine these model components
@@ -182,7 +182,7 @@ Supported solvers include IPOPT [@wachter2006ipopt] for nonlinear AC OPF,
 GLPK and CBC for linear and mixed-integer DC OPF and hosting-capacity problems,
 Gurobi for commercial MIP and NLP workflows, and NEOS for remote solver access
 without a local solver installation. While NEOS is not a solver, rather a cloud solver service, 
-we discourage the continous use of NEOS for production-level optimisation.
+we discourage the continuous use of NEOS for production-level optimization.
 However, it can be very useful for benchmarking and development, when the
 installation of a local solver is not feasible.
 
@@ -196,16 +196,16 @@ electric-vehicle integration and market-oriented charging studies
 [@kvesic2025mpc], and feasible-operation-region computation for distribution
 grid flexibility [@och2025for] and TSO-DSO coordination [@kleinhelmkamp2025ofofor;
 @kleinhelmkamp2025safeofo]. Across these applications, `potpourri` has served
-as a reusable modelling layer for translating pandapower network data into
-single- and multi-period Pyomo optimisation problems.
+as a reusable modeling layer for translating pandapower network data into
+single- and multi-period Pyomo optimization problems.
 
 Beyond individual studies, `potpourri` provides shared research infrastructure
 for developing, comparing, and extending OPF formulations for distribution-grid
 operation and planning. It has been used in several research and teaching activities at the
 Institute for High Voltage Equipment and Grids, Digitalization and Energy
 Economics (IAEW), RWTH Aachen University. Since its initial development, 
-the package has supported multiple Bachelor’s and Master’s theses as a modelling
-framework for optimisation-based distribution-grid studies. Its
+the package has supported multiple Bachelor’s and Master’s theses as a modeling
+framework for optimization-based distribution-grid studies. Its
 pandapower-compatible interface and modular Pyomo formulation have made it
 suitable for student research projects as well as peer-reviewed publications
 that require reproducible OPF-based analyses across benchmark and applied grid
@@ -223,7 +223,7 @@ reviewed by the authors.
 
 # Acknowledgements
 
-The development of `potpourri` was inspired in part by modelling concepts from
+The development of `potpourri` was inspired in part by modeling concepts from
 the `oats` package [@bukhsh2020oats]. Early development built on ideas and code
 structures from `oats`; over time, the project evolved into a standalone
 package focused on providing a pandapower-compatible interface to Pyomo-based
