@@ -42,7 +42,7 @@ authors:
 affiliations:
   - name: Institute for High Voltage Equipment and Grids, Digitalization and Energy Economics (IAEW), RWTH Aachen University, Aachen, Germany
     index: 1
-date: 24 April 2026
+date: 31 December 2026
 bibliography: paper.bib
 ---
 
@@ -67,7 +67,7 @@ IPOPT [@wachter2006ipopt], GLPK, CBC, or Gurobi. After solving, results are
 written back to `net.res_*` DataFrames through a post-processing step, keeping
 the interface consistent with the broader pandapower ecosystem.
 
-The library ships with fifteen self-contained example scripts covering
+The library ships with more than twenty self-contained example scripts covering
 single-period AC/DC OPF, multi-period planning with battery storage, hosting
 capacity analysis with binary siting variables, feasible-operation-region
 computation, and solver benchmarking across SimBench networks.
@@ -82,17 +82,7 @@ such as pandapower, are not sufficient for problems in which energy storage,
 demand flexibility, or other time-coupling constraints link decisions across
 hours or days.
 
-Several established OPF frameworks exist, including MATLAB-based tools such as
-`MATPOWER` [@zimmerman2011matpower] and Julia-based frameworks such as
-`PowerModels.jl` [@coffrin2018powermodels]. However, there remains a need for a
-Python-based framework that combines direct compatibility with pandapower
-network objects, algebraic optimisation through Pyomo, and explicit support for
-multi-period planning problems. Existing Python- and Pyomo-based OPF tools,
-such as `oats` [@bukhsh2020oats], provide valuable modelling concepts but do
-not offer the same direct integration with pandapower's network-data model or
-the same structured interface for attaching multi-period flexible resources.
-
-`potpourri` addresses this gap by providing a Python library that:
+`potpourri` addresses this need by providing a Python library that:
 
 1. Bridges pandapower's network-data model and Pyomo's algebraic modelling
    language, so users do not need to manually translate network tables into
@@ -115,6 +105,26 @@ the same structured interface for attaching multi-period flexible resources.
 The library is primarily intended for power-systems researchers and
 distribution-grid engineers who are familiar with pandapower and want to add
 optimisation capabilities without writing Pyomo models from scratch.
+
+# State of the field
+
+Established OPF frameworks include the MATLAB-based `MATPOWER`
+[@zimmerman2011matpower] and the Julia-based `PowerModels.jl`
+[@coffrin2018powermodels]. Both are mature and widely used, but neither works
+on pandapower network objects, which are the common data model of the Python
+distribution-grid community and of the SimBench benchmark grids
+[@meinecke2020simbench]. Among Python tools, pandapower itself provides
+single-snapshot power flow and a single-period OPF, but no time-coupled
+optimisation and no interface for attaching storage, heat pumps or other
+flexible resources to it. `oats` [@bukhsh2020oats] is a Pyomo-based OPF tool that
+provides valuable modelling concepts, but it has its own network data format
+and no structured interface for attaching multi-period flexible resources to a
+pandapower network.
+
+`potpourri` keeps pandapower as the data model and Pyomo as the modelling
+layer, and provides the missing multi-period and device-composition layer
+between them. It started from ideas and code structures of `oats` (see
+Acknowledgements) and is now a standalone package.
 
 # Software design
 
@@ -140,9 +150,9 @@ optimisation capabilities without writing Pyomo models from scratch.
 - `Basemodel_multi_period` adds a time index and integrates SimBench load and
   generation profiles.
 - `ACOPF_multi_period` implements full multi-period AC OPF.
-- Device modules include `Battery_multi_period`, `HeatPump_multi_period`,
+- Device modules include `Battery_multi_period`, `Heatpump_multi_period`,
   `PV_multi_period`, `Windpower_multi_period`, `Demand_multi_period`,
-  `Sgens_multi_period`, and `Generator_multi_period`.
+  `Sgens_multi_period`, `Shunts_multi_period`, and `Generator_multi_period`.
 
 ## Composable device interface
 
